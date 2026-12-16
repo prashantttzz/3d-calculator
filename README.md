@@ -1,5 +1,69 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# 3d-calculator
+# 3D print quote calculator
 
-Created in [T3 Code](https://t3.codes).
+Upload a customer's model (STL, 3MF, OBJ or STEP), pick material, quality, strength and quantity,
+and get a price. Filament jobs are **sliced with PrusaSlicer**, so weight and print time are the
+same numbers your slicer gives.
+
+## Run it
+
+Needs Node 20+ and PrusaSlicer (`sudo apt install prusa-slicer` on Ubuntu/Debian).
+
+```bash
+npm install
+npm run dev        # app on http://localhost:5173 + slicer server on :8787
+```
+
+For real use (one process serves the app and the API):
+
+```bash
+npm run build
+HOST=0.0.0.0 npm start          # http://<this-computer>:8787
+```
+
+Or with Docker (PrusaSlicer included): `docker build -t print-quote . && docker run -p 8787:8787 print-quote`
+
+| Setting (env var) | Default | What it does |
+|---|---|---|
+| `PORT` / `HOST` | `8787` / `127.0.0.1` | Use `HOST=0.0.0.0` to reach it from other devices |
+| `MAX_UPLOAD_MB` | `2048` | Largest file accepted |
+| `MAX_JOBS` | `2` | Slicer runs at the same time (each big model uses a lot of RAM) |
+| `SLICE_TIMEOUT_S` | `1200` | Stop a slice that takes longer than this |
+| `MODEL_TTL_HOURS` | `24` | Uploaded models are deleted after this long unused |
+| `SLICER_BIN` | `prusa-slicer` | Path to the PrusaSlicer binary |
+
+## How big a file can it handle?
+
+Default limit: **2 GB**, which you can change with `MAX_UPLOAD_MB`. The server streams uploads straight to disk, so the file size
+itself isn't the problem. **RAM for the slicer is the limit: roughly 4–5× the STL size.**
+
+Measured on a 12-core machine:
+
+| STL size | Triangles | Read + slice | Peak RAM |
+|---|---|---|---|
+| 200 MB | 4 M | ~30 s | 1.7 GB |
+| 1 GB | 20 M | ~2.5 min | 4.3 GB |
+
+The 3D preview in the browser is turned off for files over 150 MB (the price still works).
+Real customer files are almost always under 50 MB.
+
+## How the price is worked out
+
+1. **Weight & time**
+   - Filament: PrusaSlicer slices the model with your profile plus the customer's layer
+     height, infill, supports and material.
+   - Resin: weight from the model's exact volume plus supports; time = layers × seconds per layer
+     (parts sharing a plate print together).
+2. **Cost** = material + printer time + electricity + labour (setup + handling + finishing)
+   + finishing supplies + failed-print buffer.
+3. **Price** = cost + profit margin, × turnaround, − quantity discount, topped up to the minimum
+   order, + tax.
+
+All rates live in **Settings**, saved in the browser (Backup → Export to move them).
+
+**Exact numbers for your printer:** in PrusaSlicer use *File → Export → Export Config* and upload
+the `.ini` under **Settings → Slicer**. Until then a built-in generic profile is used.
+Uploaded profiles can't run commands on the server (`post_process` is removed).
+
+If the slicer server can't be reached, the app falls back to a rough estimate and says so.

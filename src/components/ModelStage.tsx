@@ -1,0 +1,143 @@
+import { useRef, useState } from 'react';
+import type { Vec3 } from '../lib/geometry';
+import { UPLOAD_EXTENSIONS } from '../lib/loadModel';
+import { fmtBytes, fmtNum } from '../lib/pricing';
+import { ModelViewer } from './ModelViewer';
+
+export type PreviewState =
+  | { status: 'loading' }
+  | { status: 'ready'; positions: Float32Array; overhangMask: Uint8Array }
+  | { status: 'none'; reason: string };
+
+export type UploadState =
+  | { status: 'uploading'; progress: number }
+  | { status: 'measuring' }
+  | { status: 'done' }
+  | { status: 'error'; error: string }
+  | { status: 'skipped' };
+
+interface Props {
+  name: string;
+  bytes: number;
+  preview: PreviewState;
+  upload: UploadState;
+  dims: Vec3 | null;
+  volumeCm3: number | null;
+  watertight: boolean | null;
+  triangles: number | null;
+  color: string;
+  scaleToMm: number;
+  bed: Vec3;
+  onReplace: (file: File) => void;
+  onClear: () => void;
+}
+
+export function ModelStage(p: Props) {
+  const inputRef = useRef<HTMLInputElement>(null);
+  const [showOverhangs, setShowOverhangs] = useState(false);
+  const [dragging, setDragging] = useState(false);
+
+  return (
+    <section
+      className={`stage${dragging ? ' stage--over' : ''}`}
+      aria-label="Model"
+      onDragOver={(e) => {
+        e.preventDefault();
+        setDragging(true);
+      }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node)) setDragging(false);
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        setDragging(false);
+        const f = e.dataTransfer.files[0];
+        if (f) p.onReplace(f);
+      }}
+    >
+      {p.upload.status === 'uploading' && (
+        <div className="stage__progress" role="progressbar" aria-label="Uploading model" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(p.upload.progress * 100)}>
+          <span style={{ transform: `scaleX(${p.upload.progress})` }} />
+        </div>
+      )}
+
+      <div className="stage__view">
+        {p.preview.status === 'ready' ? (
+          <ModelViewer positions={p.preview.positions} overhangMask={p.preview.overhangMask} showOverhangs={showOverhangs} color={p.color} scale={p.scaleToMm} bed={p.bed} label={p.name} />
+        ) : p.preview.status === 'loading' ? (
+          <div className="stage__empty" role="status">
+            <span className="spinner" aria-hidden="true" />
+            Building preview…
+          </div>
+        ) : (
+          <div className="stage__empty">
+            <svg viewBox="0 0 48 48" aria-hidden="true" className="stage__cube">
+              <path d="M24 5 41 14.5v19L24 43 7 33.5v-19Z M7 14.5 24 24l17-9.5 M24 24v19" />
+            </svg>
+            <span>{p.preview.reason}</span>
+          </div>
+        )}
+      </div>
+
+      <div className="stage__top">
+        <div className="stage__file">
+          <span className="stage__name" title={p.name}>
+            {p.name}
+          </span>
+          <span className="stage__meta">{fmtBytes(p.bytes)}{p.triangles ? ` · ${p.triangles.toLocaleString()} triangles` : ''}</span>
+        </div>
+        <div className="stage__actions">
+          {p.preview.status === 'ready' && (
+            <button type="button" className={`icon-btn${showOverhangs ? ' icon-btn--on' : ''}`} aria-pressed={showOverhangs} onClick={() => setShowOverhangs((v) => !v)} title="Highlight areas that need support">
+              <svg viewBox="0 0 20 20" aria-hidden="true">
+                <path d="M3 6h14M6 6v11M14 6v11M3 17h14" />
+              </svg>
+              <span className="icon-btn__text">Supports</span>
+            </button>
+          )}
+          <button type="button" className="icon-btn" onClick={() => inputRef.current?.click()} title="Replace model">
+            <svg viewBox="0 0 20 20" aria-hidden="true">
+              <path d="M4 10a6 6 0 0 1 10.2-4.3L16 7.5M16 3.5v4h-4M16 10a6 6 0 0 1-10.2 4.3L4 12.5M4 16.5v-4h4" />
+            </svg>
+            <span className="icon-btn__text">Replace</span>
+          </button>
+          <button type="button" className="icon-btn" onClick={p.onClear} aria-label="Close model and start a new quote" title="New quote">
+            <svg viewBox="0 0 20 20" aria-hidden="true">
+              <path d="M5 5l10 10M15 5 5 15" />
+            </svg>
+          </button>
+          <input
+            ref={inputRef}
+            type="file"
+            accept={UPLOAD_EXTENSIONS.join(',')}
+            className="visually-hidden"
+            tabIndex={-1}
+            aria-label="Replacement model file"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) p.onReplace(f);
+              e.target.value = '';
+            }}
+          />
+        </div>
+      </div>
+
+      <div className="stage__bottom">
+        {p.dims && (
+          <span className="chip">
+            {fmtNum(p.dims.x, 1)} × {fmtNum(p.dims.y, 1)} × {fmtNum(p.dims.z, 1)} mm
+          </span>
+        )}
+        {p.volumeCm3 !== null && <span className="chip">{fmtNum(p.volumeCm3, 1)} cm³</span>}
+        {p.watertight === false && <span className="chip chip--warn">Mesh has holes</span>}
+        {p.upload.status === 'uploading' && <span className="chip chip--accent">Uploading {Math.round(p.upload.progress * 100)}%</span>}
+        {p.upload.status === 'measuring' && <span className="chip chip--accent">Reading model on server…</span>}
+        {showOverhangs && p.preview.status === 'ready' && (
+          <span className="chip">
+            <span className="swatch" aria-hidden="true" /> needs support
+          </span>
+        )}
+      </div>
+    </section>
+  );
+}

@@ -1,0 +1,242 @@
+// Thin wrapper around the PrusaSlicer command line.
+import { spawn } from 'node:child_process';
+import { mkdtemp, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+export const SLICER_BIN = process.env.SLICER_BIN || 'prusa-slicer';
+const SLICE_TIMEOUT_MS = Number(process.env.SLICE_TIMEOUT_S || 1200) * 1000;
+const DEFAULT_PROFILE = await readFile(path.join(here, 'default-profile.ini'), 'utf8');
+
+/** Concurrency limiter: big models use a lot of RAM, so only a few slicer runs at once. */
+const MAX_JOBS = Math.max(1, Number(process.env.MAX_JOBS || 2));
+let running = 0;
+const waiting = [];
+async function withSlot(fn) {
+  if (running >= MAX_JOBS) await new Promise((resolve) => waiting.push(resolve));
+  running++;
+  try {
+    return await fn();
+  } finally {
+    running--;
+    waiting.shift()?.();
+  }
+}
+
+export class SlicerError extends Error {
+  constructor(message, status = 422) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function run(args, timeoutMs = SLICE_TIMEOUT_MS) {
+  return new Promise((resolve, reject) => {
+    // No shell: arguments are passed straight to the program.
+    const child = spawn(SLICER_BIN, args, { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, DISPLAY: '' } });
+    let out = '';
+    let err = '';
+    child.stdout.on('data', (d) => (out = (out + d).slice(-200_000)));
+    child.stderr.on('data', (d) => (err = (err + d).slice(-20_000)));
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      reject(new SlicerError(`Slicing took longer than ${Math.round(timeoutMs / 60000)} minutes and was stopped. The model may be too detailed.`, 504));
+    }, timeoutMs);
+    child.on('error', (e) => {
+      clearTimeout(timer);
+      reject(new SlicerError(e.code === 'ENOENT' ? `The slicer (${SLICER_BIN}) is not installed on the server.` : e.message, 503));
+    });
+    child.on('close', (code, signal) => {
+      clearTimeout(timer);
+      if (code === 0) resolve({ out, err });
+      else if (signal === 'SIGKILL' || code === 137) reject(new SlicerError('The slicer ran out of memory or was stopped. Try a smaller or simpler model.', 507));
+      else reject(new SlicerError(friendlyError(out + '\n' + err), 422));
+    });
+  });
+}
+
+function friendlyError(log) {
+  if (/No extrusions were generated|Empty layers|nothing to print/i.test(log)) return 'The slicer found nothing printable. The model may be too small or too thin at this scale.';
+  if (/Failed loading|Unknown file format|failed to load|cannot be read|Loading of a model file failed/i.test(log)) return 'The slicer could not read this file. It may be damaged or in an unsupported variant.';
+  log = log.replace(/\/[^\s:]+/g, '<file>'); // never echo server paths
+  const line = log.split('\n').map((l) => l.trim()).filter(Boolean).reverse().find((l) => /error|fail|invalid/i.test(l));
+  return line ? `The slicer stopped: ${line.slice(0, 300)}` : 'The slicer failed on this model.';
+}
+
+export async function slicerVersion() {
+  try {
+    const { out } = await run(['--help'], 20_000);
+    return out.split('\n')[0].trim() || 'PrusaSlicer';
+  } catch {
+    return null;
+  }
+}
+
+/** Size, volume, triangle count and whether the mesh is closed. */
+export async function modelInfo(file) {
+  try {
+    return await readInfo(file);
+  } catch (e) {
+    // Some exporters write binary STLs with all-zero normals, which PrusaSlicer can refuse.
+    // Recompute the normals in place and try once more.
+    if (file.endsWith('.stl') && (await fixBinaryStlNormals(file))) return readInfo(file);
+    throw e;
+  }
+}
+
+function readInfo(file) {
+  return withSlot(async () => {
+    const { out } = await run(['--info', file], 10 * 60_000);
+    const sections = out.split(/^\[.*\]$/m).filter((s) => /size_x/.test(s));
+    if (!sections.length) throw new SlicerError('The slicer could not read any objects in this file.');
+    const parts = sections.map((s) => Object.fromEntries([...s.matchAll(/^(\w+)\s*=\s*(.+)$/gm)].map((m) => [m[1], m[2].trim()])));
+    const num = (p, k) => Number(p[k]) || 0;
+    const min = { x: Math.min(...parts.map((p) => num(p, 'min_x'))), y: Math.min(...parts.map((p) => num(p, 'min_y'))), z: Math.min(...parts.map((p) => num(p, 'min_z'))) };
+    const max = { x: Math.max(...parts.map((p) => num(p, 'max_x'))), y: Math.max(...parts.map((p) => num(p, 'max_y'))), z: Math.max(...parts.map((p) => num(p, 'max_z'))) };
+    return {
+      size: { x: max.x - min.x, y: max.y - min.y, z: max.z - min.z },
+      volume: parts.reduce((s, p) => s + num(p, 'volume'), 0),
+      triangles: parts.reduce((s, p) => s + num(p, 'number_of_facets'), 0),
+      manifold: parts.every((p) => p.manifold === 'yes'),
+      objects: parts.length,
+    };
+  });
+}
+
+/** Streams a binary STL, rewriting every facet normal from its vertices. Returns false for ASCII STLs. */
+async function fixBinaryStlNormals(file) {
+  const fh = await open(file, 'r');
+  const head = Buffer.alloc(84);
+  await fh.read(head, 0, 84, 0);
+  const { size } = await fh.stat();
+  const count = head.readUInt32LE(80);
+  if (84 + count * 50 !== size) {
+    await fh.close();
+    return false; // ASCII or malformed
+  }
+  const tmp = `${file}.fix`;
+  const out = await open(tmp, 'w');
+  try {
+    await out.write(head, 0, 84, 0);
+    const per = 20_000;
+    const buf = Buffer.alloc(per * 50);
+    for (let done = 0; done < count; done += per) {
+      const n = Math.min(per, count - done);
+      await fh.read(buf, 0, n * 50, 84 + done * 50);
+      for (let i = 0; i < n; i++) {
+        const o = i * 50;
+        const ax = buf.readFloatLE(o + 12), ay = buf.readFloatLE(o + 16), az = buf.readFloatLE(o + 20);
+        const ux = buf.readFloatLE(o + 24) - ax, uy = buf.readFloatLE(o + 28) - ay, uz = buf.readFloatLE(o + 32) - az;
+        const vx = buf.readFloatLE(o + 36) - ax, vy = buf.readFloatLE(o + 40) - ay, vz = buf.readFloatLE(o + 44) - az;
+        const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+        const len = Math.hypot(nx, ny, nz) || 1;
+        buf.writeFloatLE(nx / len, o);
+        buf.writeFloatLE(ny / len, o + 4);
+        buf.writeFloatLE(nz / len, o + 8);
+      }
+      await out.write(buf, 0, n * 50, 84 + done * 50);
+    }
+  } finally {
+    await out.close();
+    await fh.close();
+  }
+  await rename(tmp, file);
+  return true;
+}
+
+/** Keys that must never come from an uploaded profile. post_process runs shell commands. */
+const FORBIDDEN_KEYS = new Set(['post_process', 'output_filename_format']);
+/** Keys we force so the output is plain-text G-code we can read. */
+const FORCED = { binary_gcode: '0', thumbnails: '', complete_objects: '0', wipe_tower: '0', gcode_substitutions: '' };
+
+export function sanitizeProfile(text) {
+  const lines = [];
+  for (const raw of String(text || '').split(/\r?\n/)) {
+    const m = raw.match(/^\s*([a-z0-9_]+)\s*=(.*)$/i);
+    if (!m) continue; // comments, section headers, junk
+    const key = m[1].toLowerCase();
+    if (FORBIDDEN_KEYS.has(key) || key in FORCED) continue;
+    lines.push(`${key} =${m[2]}`);
+  }
+  for (const [k, v] of Object.entries(FORCED)) lines.push(`${k} = ${v}`);
+  return lines.join('\n') + '\n';
+}
+
+/**
+ * Slice one copy of the model and read the slicer's own numbers.
+ * @param {string} file model path
+ * @param {object} o validated options
+ */
+export function slice(file, o) {
+  return withSlot(async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'pq-slice-'));
+    try {
+      const profilePath = path.join(dir, 'profile.ini');
+      await writeFile(profilePath, sanitizeProfile(o.profile || DEFAULT_PROFILE));
+      const gcode = path.join(dir, 'out.gcode');
+      const args = [
+        '--export-gcode',
+        '--load', profilePath,
+        '--layer-height', String(o.layerHeight),
+        '--fill-density', `${o.infillPercent}%`,
+        '--filament-density', String(o.filamentDensity),
+        '--filament-max-volumetric-speed', String(o.maxVolumetricSpeed),
+        '--scale', `${o.scalePercent}%`,
+        // A huge virtual bed so oversized models still slice; the app warns about fit separately.
+        '--bed-shape', '0x0,1200x0,1200x1200,0x1200',
+        '--max-print-height', '1200',
+        '--center', '600,600',
+        '--output', gcode,
+      ];
+      if (o.infillPercent >= 100) args.push('--fill-pattern', 'rectilinear');
+      if (o.supports) {
+        args.push('--support-material', '--support-material-auto', '--support-material-threshold', String(Math.round(90 - o.overhangAngle)));
+      } else {
+        args.push('--no-support-material');
+      }
+      if (o.upAxis === 'y') args.push('--rotate-x', '90');
+      args.push(file);
+
+      const started = Date.now();
+      await run(args);
+      const stats = await readGcodeStats(gcode);
+      return { ...stats, sliceMs: Date.now() - started };
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+/** PrusaSlicer writes its totals near the end of the file. */
+async function readGcodeStats(file) {
+  const fh = await open(file, 'r');
+  let tail;
+  try {
+    const { size } = await fh.stat();
+    const len = Math.min(size, 1024 * 1024);
+    const buf = Buffer.alloc(len);
+    await fh.read(buf, 0, len, size - len);
+    tail = buf.toString('utf8');
+  } finally {
+    await fh.close();
+  }
+  const pick = (re) => {
+    const m = tail.match(re);
+    return m ? Number(m[1]) : null;
+  };
+  const grams = pick(/^; total filament used \[g\] = ([\d.]+)/m) ?? pick(/^; filament used \[g\] = ([\d.]+)/m);
+  const filamentMm = pick(/^; filament used \[mm\] = ([\d.]+)/m);
+  const cm3 = pick(/^; filament used \[cm3\] = ([\d.]+)/m);
+  const timeText = tail.match(/^; estimated printing time \(normal mode\) = (.+)$/m)?.[1]?.trim();
+  const firstLayer = pick(/^; first_layer_height = ([\d.]+)/m);
+  if (grams === null || !timeText) throw new SlicerError('The slicer finished but did not report weight or time.');
+  return { grams, filamentMm, cm3, printSeconds: parseDuration(timeText), firstLayerHeight: firstLayer };
+}
+
+export function parseDuration(text) {
+  let s = 0;
+  for (const [, n, unit] of text.matchAll(/(\d+)\s*([dhms])/g)) s += Number(n) * { d: 86400, h: 3600, m: 60, s: 1 }[unit];
+  return s;
+}
