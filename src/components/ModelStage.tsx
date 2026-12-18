@@ -21,6 +21,8 @@ interface Props {
   bytes: number;
   preview: PreviewState;
   upload: UploadState;
+  /** Set while the slicer works on this model; pct is 0–1 once it reports. */
+  slicing: { pct?: number; queued: number } | null;
   dims: Vec3 | null;
   volumeCm3: number | null;
   watertight: boolean | null;
@@ -76,6 +78,7 @@ export function ModelStage(p: Props) {
             label={p.name}
             view={view}
             autoRotate={spin}
+            scan={p.slicing ? (p.slicing.queued ? null : (p.slicing.pct ?? -1)) : undefined}
           />
         ) : p.preview.status === 'loading' ? (
           <div className="stage__empty" role="status">
@@ -148,6 +151,12 @@ export function ModelStage(p: Props) {
           {p.watertight === false && <span className="chip chip--warn">Mesh has holes</span>}
           {p.upload.status === 'uploading' && <span className="chip chip--accent">Uploading {Math.round(p.upload.progress * 100)}%</span>}
           {p.upload.status === 'measuring' && <span className="chip chip--accent">Reading model on server…</span>}
+          {p.slicing && (
+            <span className="chip chip--accent">
+              <span className="spinner spinner--sm" aria-hidden="true" />
+              {p.slicing.queued ? 'Waiting to slice' : p.slicing.pct !== undefined ? `Slicing ${Math.floor(p.slicing.pct * 100)}%` : 'Slicing…'}
+            </span>
+          )}
           {showOverhangs && ready && (
             <span className="chip">
               <span className="swatch" aria-hidden="true" /> needs support

@@ -9,7 +9,8 @@ export type WorkStep = 'connect' | 'upload' | 'read' | 'slice';
 
 export type PriceStatus =
   | { kind: 'exact' }
-  | { kind: 'working'; step: WorkStep; pct?: number }
+  /** pct is 0–1; stage and queued come from the slicer while slicing */
+  | { kind: 'working'; step: WorkStep; pct?: number; stage?: string; queued?: number }
   | { kind: 'estimate'; reason: string }
   | { kind: 'resin' };
 
@@ -143,7 +144,7 @@ export function QuotePanel(props: Props) {
             </span>
           </div>
         )}
-        {status.kind === 'working' && <WorkProgress step={status.step} pct={status.pct} />}
+        {status.kind === 'working' && <WorkProgress step={status.step} pct={status.pct} stage={status.stage} queued={status.queued ?? 0} />}
       </div>
 
       {problem && (
@@ -362,23 +363,44 @@ const STEPS: { id: WorkStep; label: string }[] = [
   { id: 'slice', label: 'Slice' },
 ];
 
-function WorkProgress({ step, pct }: { step: WorkStep; pct?: number }) {
+/** PrusaSlicer's stage names, in words a customer understands. */
+function friendlyStage(stage: string | undefined): string {
+  const s = (stage ?? '').toLowerCase();
+  if (!s || s.includes('waiting')) return 'Starting the slicer';
+  if (s.includes('loading')) return 'Loading the model';
+  if (s.includes('triangulated') || s.includes('slicing')) return 'Cutting the model into layers';
+  if (s.includes('perimeter') && !s.includes('overhang')) return 'Tracing the walls';
+  if (s.includes('infill') || s.includes('fill')) return 'Filling the inside';
+  if (s.includes('support')) return 'Adding supports';
+  if (s.includes('overhang') || s.includes('skirt') || s.includes('brim')) return 'Finishing touches';
+  if (s.includes('g-code') || s.includes('gcode')) return 'Working out print time';
+  if (s.includes('result') || s.includes('done')) return 'Almost done';
+  return stage!;
+}
+
+function WorkProgress({ step, pct, stage, queued }: { step: WorkStep; pct?: number; stage?: string; queued: number }) {
   const seconds = useStepClock(step);
   const at = step === 'connect' ? 0 : STEPS.findIndex((s) => s.id === step);
+  const percent = pct !== undefined && queued === 0 ? pct * 100 : null;
+
   const text =
     step === 'connect'
       ? 'Waking up the slicer'
       : step === 'upload'
-        ? `Uploading${pct !== undefined ? ` ${Math.round(pct * 100)}%` : ''}`
+        ? 'Uploading the model'
         : step === 'read'
           ? 'Reading the model'
-          : 'Slicing with PrusaSlicer';
+          : queued > 0
+            ? `Waiting for ${queued === 1 ? 'another model' : `${queued} other models`} to finish slicing`
+            : friendlyStage(stage);
   const hint =
     step === 'connect' && seconds >= 4
       ? 'The free server sleeps when nobody uses it. The first quote can take up to a minute.'
-      : step === 'slice' && seconds >= 20
-        ? 'Big or detailed models take a minute or two. The price above is a rough estimate until then.'
-        : null;
+      : step === 'slice' && queued > 0
+        ? 'The server slices one model at a time. Yours is next in line.'
+        : step === 'slice' && seconds >= 20
+          ? 'Big or detailed models take a minute or two. The price above is a rough estimate until then.'
+          : null;
 
   return (
     <div className="work">
@@ -391,12 +413,22 @@ function WorkProgress({ step, pct }: { step: WorkStep; pct?: number }) {
           </li>
         ))}
       </ol>
-      <div className="work__bar" aria-hidden="true">
-        <span style={step === 'upload' && pct !== undefined ? { width: `${Math.max(4, pct * 100)}%` } : undefined} className={step === 'upload' && pct !== undefined ? '' : 'is-indeterminate'} />
+      <div
+        className="work__bar"
+        role="progressbar"
+        aria-label={text}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={percent !== null ? Math.round(percent) : undefined}
+      >
+        <span style={percent !== null ? { width: `${Math.max(3, percent)}%` } : undefined} className={percent !== null ? '' : 'is-indeterminate'} />
       </div>
       <p className="work__text">
-        {text}
-        {seconds >= 2 && <span className="work__time"> · {fmtClock(seconds)}</span>}
+        <span className="work__stage">{text}</span>
+        <span className="work__meta">
+          {percent !== null && <strong>{Math.floor(percent)}%</strong>}
+          {seconds >= 2 && <span>{fmtClock(seconds)}</span>}
+        </span>
       </p>
       {hint && <p className="work__hint">{hint}</p>}
     </div>

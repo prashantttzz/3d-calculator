@@ -6,7 +6,7 @@ import { QuoteDocument } from './components/QuoteDocument';
 import { QuotePanel, type PriceStatus } from './components/QuotePanel';
 import { SettingsPage } from './components/SettingsPage';
 import { ServerPill, UploadHero } from './components/UploadHero';
-import { ApiError, getHealth, sliceModel, uploadModel, type UploadResult } from './lib/api';
+import { ApiError, getHealth, getSliceProgress, newJobId, sliceModel, uploadModel, type SliceProgress, type UploadResult } from './lib/api';
 import type { MeshStats } from './lib/geometry';
 import { extensionOf, PREVIEW_EXTENSIONS, PREVIEW_LIMIT_BYTES, sampleModelFile, UPLOAD_EXTENSIONS, type UpAxis } from './lib/loadModel';
 import { parseLocally } from './lib/localParse';
@@ -14,6 +14,7 @@ import { calculateQuote, findMaterial, fmtBytes, geometryFromStats, sliceRequest
 import { buildCustomerQuote, decodeCustomerQuote, type CustomerQuote } from './lib/customerQuote';
 import { DEFAULT_SETTINGS, loadSettings, saveSettings, type ShopSettings } from './lib/settings';
 import { useBrandColor, useTheme } from './lib/theme';
+import { useCreep } from './lib/useCreep';
 
 export type ServerState = { status: 'checking' } | { status: 'online'; maxUploadMb: number; slicer: string } | { status: 'offline'; error: string };
 
@@ -36,7 +37,7 @@ interface Job {
   file: File;
 }
 
-type SliceState = { key: string; status: 'slicing' } | { key: string; status: 'done'; result: SliceResult } | { key: string; status: 'error'; error: string };
+type SliceState = { key: string; status: 'slicing'; jobId: string } | { key: string; status: 'done'; result: SliceResult } | { key: string; status: 'error'; error: string };
 
 export default function App() {
   const hashValue = useSyncExternalStore(subscribeHash, () => window.location.hash);
@@ -174,8 +175,9 @@ export default function App() {
     }
     const ctrl = new AbortController();
     const timer = window.setTimeout(() => {
-      setSlice({ key: sliceKey, status: 'slicing' });
-      sliceModel(serverModel.id, sliceReq, profile, ctrl.signal).then(
+      const jobId = newJobId();
+      setSlice({ key: sliceKey, status: 'slicing', jobId });
+      sliceModel(serverModel.id, sliceReq, profile, ctrl.signal, jobId).then(
         (result) => {
           sliceCache.current.set(sliceKey, result);
           setSlice({ key: sliceKey, status: 'done', result });
@@ -200,6 +202,31 @@ export default function App() {
     // sliceKey captures serverModel, sliceReq and profile
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sliceKey]);
+
+  // ---- Live slicer progress (polled while a slice runs) ----------------------------------
+  const [sliceProgress, setSliceProgress] = useState<{ jobId: string; p: SliceProgress } | null>(null);
+  const slicingJob = slice?.status === 'slicing' && slice.key === sliceKey ? slice.jobId : null;
+  useEffect(() => {
+    if (!slicingJob) return;
+    const ctrl = new AbortController();
+    let timer = 0;
+    const poll = async () => {
+      try {
+        const p = await getSliceProgress(slicingJob, ctrl.signal);
+        setSliceProgress({ jobId: slicingJob, p });
+      } catch {
+        /* not started yet, or an older server without progress: keep the indeterminate bar */
+      }
+      if (!ctrl.signal.aborted) timer = window.setTimeout(poll, 700);
+    };
+    timer = window.setTimeout(poll, 400);
+    return () => {
+      ctrl.abort();
+      window.clearTimeout(timer);
+    };
+  }, [slicingJob]);
+  const liveSlice = sliceProgress && sliceProgress.jobId === slicingJob ? sliceProgress.p : null;
+  const slicePct = useCreep(liveSlice && !liveSlice.queued ? liveSlice.pct : null);
 
   // ---- Price ---------------------------------------------------------------------------
   const geometry = useMemo<ModelGeometry | null>(() => {
@@ -247,7 +274,7 @@ export default function App() {
   } else if (slice?.key === sliceKey && slice?.status === 'error') {
     status = { kind: 'estimate', reason: 'slicing failed' };
     problem = slice.error;
-  } else status = { kind: 'working', step: 'slice' };
+  } else status = { kind: 'working', step: 'slice', pct: slicePct !== null ? slicePct / 100 : undefined, stage: liveSlice?.stage, queued: liveSlice?.queued };
 
   const cq = useMemo<CustomerQuote | null>(() => (priced.quote && job ? buildCustomerQuote(priced.quote, options, settings, job.file.name) : null), [priced.quote, options, settings, job]);
 
@@ -315,6 +342,7 @@ export default function App() {
               bytes={job.file.size}
               preview={preview}
               upload={upload}
+              slicing={status.kind === 'working' && status.step === 'slice' ? { pct: status.pct, queued: status.queued ?? 0 } : null}
               dims={priced.quote?.size ?? null}
               volumeCm3={priced.quote?.modelVolumeCm3 ?? null}
               watertight={geometry?.watertight ?? null}

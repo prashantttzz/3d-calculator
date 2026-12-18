@@ -33,6 +33,11 @@ if (!version) console.warn('⚠  PrusaSlicer was not found. Install it (apt inst
 const infoCache = new Map();
 const sliceCache = new Map();
 const inFlight = new Map();
+/** slice key → live progress of the run */
+const liveProgress = new Map();
+/** app job id → slice key, so the app can ask how a slice is going */
+const jobKeys = new Map();
+const JOB_ID = /^[A-Za-z0-9-]{8,64}$/;
 
 function corsHeaders(req) {
   const origin = req.headers.origin;
@@ -149,12 +154,22 @@ async function sliceModel(req, res) {
     profile: typeof b.profile === 'string' && b.profile.trim() ? b.profile : null,
   };
   const key = createHash('sha256').update(b.modelId).update(JSON.stringify(opts)).digest('hex');
+  // The app polls /api/slice/progress?job=<jobId> while this request runs.
+  if (typeof b.jobId === 'string' && JOB_ID.test(b.jobId)) {
+    jobKeys.set(b.jobId, { key, at: Date.now() });
+    if (jobKeys.size > 5000) jobKeys.delete(jobKeys.keys().next().value);
+  }
   let result = sliceCache.get(key);
   if (!result) {
     // Identical requests that arrive together share one slicer run.
     let job = inFlight.get(key);
     if (!job) {
-      job = slice(file, opts).finally(() => inFlight.delete(key));
+      const progress = { pct: 0, stage: 'Waiting', queued: 0 };
+      liveProgress.set(key, progress);
+      job = slice(file, opts, progress).finally(() => {
+        inFlight.delete(key);
+        liveProgress.delete(key);
+      });
       inFlight.set(key, job);
     }
     result = await job;
@@ -163,6 +178,16 @@ async function sliceModel(req, res) {
   }
   await touch(file);
   send(res, 200, { ...result, slicer: version });
+}
+
+/** GET /api/slice/progress?job=<jobId>  →  { pct, stage, queued } */
+function sliceProgress(res, url) {
+  const id = url.searchParams.get('job') ?? '';
+  const job = JOB_ID.test(id) ? jobKeys.get(id) : undefined;
+  if (!job) return send(res, 404, { error: 'Unknown job.' });
+  const p = liveProgress.get(job.key);
+  if (p) return send(res, 200, { pct: p.pct, stage: p.stage, queued: p.queued });
+  send(res, 200, { pct: sliceCache.has(job.key) ? 100 : 0, stage: sliceCache.has(job.key) ? 'Done' : 'Waiting', queued: 0 });
 }
 
 async function touch(file) {
@@ -213,6 +238,7 @@ const server = createServer(async (req, res) => {
     }
     if (url.pathname === '/api/models' && req.method === 'POST') return await uploadModel(req, res, url);
     if (url.pathname === '/api/slice' && req.method === 'POST') return await sliceModel(req, res);
+    if (url.pathname === '/api/slice/progress' && req.method === 'GET') return sliceProgress(res, url);
     if (url.pathname.startsWith('/api/')) return send(res, 404, { error: 'Not found' });
     if (req.method === 'GET' || req.method === 'HEAD') return await serveStatic(req, res, url);
     send(res, 405, { error: 'Method not allowed' });

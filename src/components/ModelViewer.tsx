@@ -16,6 +16,11 @@ interface ModelViewerProps {
   /** Camera preset; bump `n` to apply the same one again. */
   view: { name: ViewName; n: number };
   autoRotate: boolean;
+  /**
+   * Slicing animation: a layer plane rising through the model.
+   * undefined = off, -1 = sweep (progress unknown), null = paused (queued), 0–1 = progress.
+   */
+  scan?: number | null;
 }
 
 export type ViewName = 'iso' | 'front' | 'side' | 'top';
@@ -43,7 +48,12 @@ interface Stage {
   render: () => void;
 }
 
-export function ModelViewer({ positions, overhangMask, showOverhangs, color, scale, bed, label, view, autoRotate }: ModelViewerProps) {
+export function ModelViewer({ positions, overhangMask, showOverhangs, color, scale, bed, label, view, autoRotate, scan }: ModelViewerProps) {
+  const scanRef = useRef(scan);
+  useEffect(() => {
+    scanRef.current = scan;
+  }, [scan]);
+  const scanning = scan !== undefined;
   const hostRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<Stage | null>(null);
   const [webglError, setWebglError] = useState<string | null>(null);
@@ -182,6 +192,61 @@ export function ModelViewer({ positions, overhangMask, showOverhangs, color, sca
       stage.controls.autoRotate = false;
     };
   }, [autoRotate]);
+
+  // Slicing: a glowing layer plane that climbs the model as the slicer reports progress.
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage?.mesh || !scanning) return;
+    const mesh = stage.mesh;
+    mesh.geometry.computeBoundingBox();
+    const box = mesh.geometry.boundingBox!;
+    const w = (box.max.x - box.min.x) * scale * 1.25 + 4;
+    const d = (box.max.y - box.min.y) * scale * 1.25 + 4;
+    const top = box.max.z * scale;
+    const accent = new THREE.Color(getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#4f46e5');
+
+    const group = new THREE.Group();
+    const plane = new THREE.Mesh(
+      new THREE.PlaneGeometry(w, d),
+      new THREE.MeshBasicMaterial({ color: accent, transparent: true, opacity: 0.16, side: THREE.DoubleSide, depthWrite: false }),
+    );
+    const edge = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.PlaneGeometry(w, d)), new THREE.LineBasicMaterial({ color: accent, transparent: true, opacity: 0.85 }));
+    group.add(plane, edge);
+    group.renderOrder = 2;
+    stage.holder.add(group);
+
+    let raf = 0;
+    let h = 0;
+    const t0 = performance.now();
+    const calm = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    // Redrawing a huge mesh every frame can starve slow devices: fewer frames for big models.
+    const tris = positions.length / 9;
+    const minGap = tris > 1_500_000 ? 250 : tris > 500_000 ? 120 : tris > 150_000 ? 50 : 33;
+    let lastDraw = 0;
+    const tick = (t: number) => {
+      const s = scanRef.current;
+      let target: number;
+      if (s === null || s === undefined) target = h; // queued: hold still
+      else if (s < 0) target = calm ? h : top * (0.5 - 0.5 * Math.cos(((t - t0) / 2200) * Math.PI)); // unknown: sweep up and down
+      else target = top * Math.min(1, Math.max(0, s));
+      h += (target - h) * (s !== null && s !== undefined && s < 0 ? 1 : 0.08);
+      group.position.z = h + 0.05;
+      const pulse = calm ? 0.15 : 0.12 + 0.06 * Math.sin((t - t0) / 300);
+      (plane.material as THREE.MeshBasicMaterial).opacity = pulse;
+      if (t - lastDraw >= minGap) {
+        lastDraw = t;
+        stage.render();
+      }
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => {
+      cancelAnimationFrame(raf);
+      stage.holder.remove(group);
+      disposeGroup(group);
+      stage.render();
+    };
+  }, [scanning, positions, scale]);
 
   // Clean three-quarter shot without the bed, for the printed quote.
   useEffect(() => {

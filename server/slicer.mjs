@@ -14,14 +14,20 @@ const DEFAULT_PROFILE = await readFile(path.join(here, 'default-profile.ini'), '
 const MAX_JOBS = Math.max(1, Number(process.env.MAX_JOBS || 2));
 let running = 0;
 const waiting = [];
-async function withSlot(fn) {
-  if (running >= MAX_JOBS) await new Promise((resolve) => waiting.push(resolve));
+async function withSlot(fn, progress) {
+  if (running >= MAX_JOBS) {
+    if (progress) progress.queued = waiting.length + 1;
+    await new Promise((resolve) => waiting.push({ resolve, progress }));
+  }
+  if (progress) progress.queued = 0;
   running++;
   try {
     return await fn();
   } finally {
     running--;
-    waiting.shift()?.();
+    waiting.shift()?.resolve();
+    // Everyone still waiting moves up one place.
+    waiting.forEach((w, i) => w.progress && (w.progress.queued = i + 1));
   }
 }
 
@@ -32,13 +38,25 @@ export class SlicerError extends Error {
   }
 }
 
-function run(args, timeoutMs = SLICE_TIMEOUT_MS) {
+/**
+ * @param {string[]} args
+ * @param {number} [timeoutMs]
+ * @param {(line: string) => void} [onLine] called for each line PrusaSlicer prints
+ */
+function run(args, timeoutMs = SLICE_TIMEOUT_MS, onLine) {
   return new Promise((resolve, reject) => {
     // No shell: arguments are passed straight to the program.
     const child = spawn(SLICER_BIN, args, { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, DISPLAY: '' } });
     let out = '';
     let err = '';
-    child.stdout.on('data', (d) => (out = (out + d).slice(-200_000)));
+    let partial = '';
+    child.stdout.on('data', (d) => {
+      out = (out + d).slice(-200_000);
+      if (!onLine) return;
+      const lines = (partial + d).split('\n');
+      partial = lines.pop() ?? '';
+      for (const line of lines) onLine(line);
+    });
     child.stderr.on('data', (d) => (err = (err + d).slice(-20_000)));
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
@@ -165,12 +183,30 @@ export function sanitizeProfile(text) {
 }
 
 /**
+ * Live progress of one slicer run, updated while it works.
+ * @typedef {{ pct: number, stage: string, queued: number }} Progress
+ */
+
+/** Reads PrusaSlicer's own progress lines: "45 => Making infill". */
+export function parseProgressLine(line) {
+  const m = /^(\d{1,3}) => (.+)$/.exec(line.trim());
+  if (!m) return null;
+  const pct = Number(m[1]);
+  // Drop file paths from "Exporting G-code to /tmp/...".
+  const stage = m[2].replace(/ to .*$/, '').trim().slice(0, 80);
+  return pct <= 100 ? { pct, stage } : null;
+}
+
+/**
  * Slice one copy of the model and read the slicer's own numbers.
  * @param {string} file model path
  * @param {object} o validated options
+ * @param {Progress} [progress] updated as the slicer reports progress
  */
-export function slice(file, o) {
+export function slice(file, o, progress = { pct: 0, stage: '', queued: 0 }) {
   return withSlot(async () => {
+    progress.stage = 'Loading model';
+    progress.pct = 2;
     const dir = await mkdtemp(path.join(tmpdir(), 'pq-slice-'));
     try {
       const profilePath = path.join(dir, 'profile.ini');
@@ -200,13 +236,19 @@ export function slice(file, o) {
       args.push(file);
 
       const started = Date.now();
-      await run(args);
+      await run(args, SLICE_TIMEOUT_MS, (line) => {
+        const p = parseProgressLine(line);
+        // Stages can report slightly out of order (89 then 88): never go backwards.
+        if (p && p.pct >= progress.pct) Object.assign(progress, p);
+      });
+      progress.stage = 'Reading results';
+      progress.pct = 99;
       const stats = await readGcodeStats(gcode);
       return { ...stats, sliceMs: Date.now() - started };
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
-  });
+  }, progress);
 }
 
 /** PrusaSlicer writes its totals near the end of the file. */

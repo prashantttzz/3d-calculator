@@ -69,12 +69,31 @@ export function uploadModel(file: File, onProgress: (fraction: number) => void):
   return { promise, abort: () => xhr.abort() };
 }
 
-export async function sliceModel(modelId: string, req: SliceRequest, profile: string | null, signal?: AbortSignal): Promise<SliceResult> {
+/** `jobId` lets the app ask for live progress with getSliceProgress while this runs. */
+export async function sliceModel(modelId: string, req: SliceRequest, profile: string | null, signal?: AbortSignal, jobId?: string): Promise<SliceResult> {
   const res = await fetch(`${API}/api/slice`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ modelId, ...req, profile }),
+    body: JSON.stringify({ modelId, ...req, profile, jobId }),
     signal,
   });
   return parse<SliceResult>(res);
+}
+
+export interface SliceProgress {
+  /** 0–100, from PrusaSlicer's own progress reports */
+  pct: number;
+  /** PrusaSlicer's stage name, e.g. "Making infill" */
+  stage: string;
+  /** Place in the queue when another slice is running; 0 = slicing now */
+  queued: number;
+}
+
+export async function getSliceProgress(jobId: string, signal?: AbortSignal): Promise<SliceProgress> {
+  const res = await fetch(`${API}/api/slice/progress?job=${encodeURIComponent(jobId)}`, { signal, cache: 'no-store' });
+  return parse<SliceProgress>(res);
+}
+
+export function newJobId(): string {
+  return typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
 }
