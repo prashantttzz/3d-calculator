@@ -1,18 +1,21 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState, type RefObject } from 'react';
+import { customerQuoteText, encodeCustomerQuote, shareUrl, type CustomerQuote } from '../lib/customerQuote';
 import type { UpAxis } from '../lib/loadModel';
 import { fmtHours, fmtMoney, fmtNum, type FileUnits, type Quote, type QuoteOptions } from '../lib/pricing';
-import { QUALITY_PRESETS, type ShopSettings } from '../lib/settings';
+import { QUALITY_PRESETS, type Material, type ShopSettings } from '../lib/settings';
 import { NumberField, Segmented, SelectField, Stepper, Switch } from './fields';
 
+export type WorkStep = 'connect' | 'upload' | 'read' | 'slice';
+
 export type PriceStatus =
-  | { kind: 'exact'; slicer: string }
-  | { kind: 'slicing' }
-  | { kind: 'waiting'; text: string }
+  | { kind: 'exact' }
+  | { kind: 'working'; step: WorkStep; pct?: number }
   | { kind: 'estimate'; reason: string }
   | { kind: 'resin' };
 
 interface Props {
   quote: Quote | null;
+  cq: CustomerQuote | null;
   quoteError: string | null;
   status: PriceStatus;
   /** Why the exact price is not available (upload or slicer error). */
@@ -24,7 +27,7 @@ interface Props {
   settings: ShopSettings;
   ownerView: boolean;
   onOwnerView: (v: boolean) => void;
-  modelName: string;
+  onPrint: () => void;
 }
 
 const STRENGTH = [
@@ -35,57 +38,78 @@ const STRENGTH = [
 ];
 
 export function QuotePanel(props: Props) {
-  const { quote, quoteError, status, problem, options, onChange, up, onUp, settings, ownerView, onOwnerView, modelName } = props;
-  const [copied, setCopied] = useState('');
+  const { quote, cq, quoteError, status, problem, options, onChange, up, onUp, settings, ownerView, onOwnerView, onPrint } = props;
+  const [note, setNote] = useState('');
+  const noteTimer = useRef(0);
+  const priceRef = useRef<HTMLDivElement>(null);
+  const priceVisible = useInView(priceRef);
   const sym = settings.currencySymbol;
   const money = (n: number) => fmtMoney(n, sym);
   const qty = Math.max(1, Math.floor(options.quantity));
   const material = settings.materials.find((m) => m.id === options.materialId) ?? settings.materials[0];
   const isResin = material?.process === 'resin';
-  const quality = QUALITY_PRESETS.find((q) => q.id === options.qualityId);
   const post = settings.postProcessing.find((p) => p.id === options.postProcessId);
   const urgency = settings.urgency.find((u) => u.id === options.urgencyId);
   const strength = STRENGTH.some((s) => s.value === String(options.infillPercent)) ? String(options.infillPercent) : '';
-  const pending = status.kind === 'slicing' || status.kind === 'waiting';
+  const working = status.kind === 'working';
+  const shownTotal = useTween(quote?.total ?? 0);
 
-  const copy = async () => {
-    if (!quote) return;
-    const text = [
-      `3D print quote${settings.shopName ? ` · ${settings.shopName}` : ''}`,
-      `Model: ${modelName}`,
-      `${quote.material.name} · ${quality?.name ?? ''} (${quote.layerHeight} mm)${isResin ? '' : ` · ${options.infillPercent}% infill`}`,
-      `Size: ${fmtNum(quote.size.x, 1)} × ${fmtNum(quote.size.y, 1)} × ${fmtNum(quote.size.z, 1)} mm`,
-      `Weight: ${fmtNum(quote.gramsPerPart, 1)} g${qty > 1 ? ' each' : ''} · Print time: ${fmtHours(quote.printHours)}`,
-      post && post.minutesPerPart > 0 ? `Finish: ${post.name}` : '',
-      urgency && urgency.multiplier !== 1 ? `Turnaround: ${urgency.name}` : '',
-      '',
-      `Quantity: ${qty}`,
-      qty > 1 ? `Price each: ${money(quote.perUnit)}` : '',
-      quote.discount ? `Includes ${quote.discountPercent}% quantity discount` : '',
-      quote.tax ? `Includes tax (${settings.taxPercent}%): ${money(quote.tax)}` : '',
-      `Total: ${money(quote.total)}`,
-    ]
-      .filter((l, i, a) => l !== '' || a[i - 1] !== '')
-      .join('\n');
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopied('Copied. Paste it into WhatsApp, email or chat.');
-    } catch {
-      setCopied('The browser blocked copying. Use Save PDF instead.');
-    }
-    window.setTimeout(() => setCopied(''), 4000);
+  const flash = (text: string) => {
+    setNote(text);
+    window.clearTimeout(noteTimer.current);
+    noteTimer.current = window.setTimeout(() => setNote(''), 4500);
   };
+  useEffect(() => () => window.clearTimeout(noteTimer.current), []);
+
+  const copyText = async () => {
+    if (!cq) return;
+    try {
+      await navigator.clipboard.writeText(customerQuoteText(cq));
+      flash('Copied. Paste it into WhatsApp, email or chat.');
+    } catch {
+      flash('The browser blocked copying. Use Save PDF instead.');
+    }
+  };
+
+  const shareLink = async () => {
+    if (!cq) return;
+    const url = shareUrl(await encodeCustomerQuote(cq));
+    const touch = window.matchMedia?.('(pointer: coarse)').matches;
+    if (touch && typeof navigator.share === 'function') {
+      try {
+        await navigator.share({ title: `Quote ${cq.no}`, text: `${cq.shop.name ? `${cq.shop.name}: ` : ''}quote for ${cq.model}`, url });
+        return;
+      } catch (e) {
+        if (e instanceof DOMException && e.name === 'AbortError') return;
+      }
+    }
+    try {
+      await navigator.clipboard.writeText(url);
+      flash('Link copied. Anyone with the link can view this quote.');
+    } catch {
+      window.prompt('Copy this link:', url);
+    }
+  };
+
+  const filament = settings.materials.filter((m) => m.process !== 'resin');
+  const resin = settings.materials.filter((m) => m.process === 'resin');
 
   return (
     <aside className="panel" aria-label="Quote">
       {/* Price */}
-      <div className={`price${pending ? ' price--pending' : ''}`} aria-live="polite" aria-busy={pending}>
-        {(quote || !problem) && <StatusBadge status={status} />}
+      <div ref={priceRef} className={`price${working ? ' price--pending' : ''}`} aria-busy={working}>
+        <div className="price__status" role="status">
+          {(quote || !problem) && <StatusBadge status={status} />}
+        </div>
         {quote ? (
           <>
-            <p className="price__total">
-              <span className="visually-hidden">Total: </span>
+            <p className="visually-hidden" aria-live="polite">
+              {working ? 'Estimated total ' : 'Total '}
               {money(quote.total)}
+            </p>
+            <p className="price__total" aria-hidden="true">
+              {working && <span className="price__approx">≈</span>}
+              {money(shownTotal)}
             </p>
             <p className="price__sub">
               {qty > 1 ? `${money(quote.perUnit)} each · ${qty} parts` : '1 part'}
@@ -109,8 +133,17 @@ export function QuotePanel(props: Props) {
             {quoteError}
           </p>
         ) : problem ? null : (
-          <p className="price__placeholder">Measuring the model…</p>
+          <div className="price__skeleton" aria-hidden="true">
+            <span className="skel skel--total" />
+            <span className="skel skel--line" />
+            <span className="skel-row">
+              <span className="skel skel--pill" />
+              <span className="skel skel--pill" />
+              <span className="skel skel--pill" />
+            </span>
+          </div>
         )}
+        {status.kind === 'working' && <WorkProgress step={status.step} pct={status.pct} />}
       </div>
 
       {problem && (
@@ -131,18 +164,8 @@ export function QuotePanel(props: Props) {
       <form className="opts" onSubmit={(e) => e.preventDefault()}>
         <fieldset className="opt">
           <legend className="field__label">Material</legend>
-          <div className="chips">
-            {settings.materials.map((m) => (
-              <label key={m.id} className="chip-opt">
-                <input type="radio" name="material" value={m.id} checked={material?.id === m.id} onChange={() => onChange({ materialId: m.id })} />
-                <span>
-                  <span className="chip-opt__dot" style={{ background: m.color }} aria-hidden="true" />
-                  {m.name}
-                  {m.process === 'resin' && <small>resin</small>}
-                </span>
-              </label>
-            ))}
-          </div>
+          <MaterialGroup label={resin.length && filament.length ? 'Filament' : null} items={filament} selected={material?.id} onPick={(materialId) => onChange({ materialId })} />
+          <MaterialGroup label={resin.length && filament.length ? 'Resin' : null} items={resin} selected={material?.id} onPick={(materialId) => onChange({ materialId })} />
         </fieldset>
 
         <Segmented
@@ -175,21 +198,23 @@ export function QuotePanel(props: Props) {
                 { value: 'none', label: 'None' },
               ]}
             />
-            <SelectField label="Finish" value={options.postProcessId} onChange={(postProcessId) => onChange({ postProcessId })}>
-              {settings.postProcessing.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-            </SelectField>
-            <SelectField label="Turnaround" value={options.urgencyId} onChange={(urgencyId) => onChange({ urgencyId })}>
-              {settings.urgency.map((u) => (
-                <option key={u.id} value={u.id}>
-                  {u.name}
-                  {u.multiplier !== 1 ? ` (${u.multiplier > 1 ? '+' : ''}${fmtNum((u.multiplier - 1) * 100, 0)}%)` : ''}
-                </option>
-              ))}
-            </SelectField>
+            <div className="opts__pair">
+              <SelectField label="Finish" value={options.postProcessId} onChange={(postProcessId) => onChange({ postProcessId })}>
+                {settings.postProcessing.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </SelectField>
+              <SelectField label="Turnaround" value={options.urgencyId} onChange={(urgencyId) => onChange({ urgencyId })}>
+                {settings.urgency.map((u) => (
+                  <option key={u.id} value={u.id}>
+                    {u.name}
+                    {u.multiplier !== 1 ? ` (${u.multiplier > 1 ? '+' : ''}${fmtNum((u.multiplier - 1) * 100, 0)}%)` : ''}
+                  </option>
+                ))}
+              </SelectField>
+            </div>
             <div className="opts__pair">
               {!isResin && <NumberField label="Infill" value={options.infillPercent} min={0} max={100} step={5} suffix="%" integer onChange={(infillPercent) => onChange({ infillPercent })} />}
               <NumberField label="Scale" value={options.scalePercent} min={1} max={2000} step={5} suffix="%" onChange={(scalePercent) => onChange({ scalePercent })} />
@@ -210,7 +235,7 @@ export function QuotePanel(props: Props) {
       </form>
 
       {/* Breakdown */}
-      {quote && (
+      {quote && cq && (
         <details className="more">
           <summary>Price breakdown</summary>
           <div className="more__body">
@@ -218,7 +243,7 @@ export function QuotePanel(props: Props) {
             <table className="lines">
               <caption className="visually-hidden">Price breakdown</caption>
               <tbody>
-                {ownerView ? (
+                {ownerView && (
                   <>
                     {quote.lines.map((l) => (
                       <tr key={l.key}>
@@ -241,47 +266,19 @@ export function QuotePanel(props: Props) {
                       <td>{money(quote.profit)}</td>
                     </tr>
                   </>
-                ) : (
-                  <tr>
+                )}
+                {(ownerView ? cq.lines.slice(1) : cq.lines).map(([label, detail, amount]) => (
+                  <tr key={label} className={amount < 0 ? 'lines__good' : undefined}>
                     <th scope="row">
-                      Printing
-                      <small>
-                        {quote.material.name}, {quality?.name.toLowerCase()} quality{post && post.minutesPerPart > 0 ? `, ${post.name.toLowerCase()}` : ''}
-                      </small>
+                      {label}
+                      {detail && <small>{detail}</small>}
                     </th>
-                    <td>{money(quote.productionCost + quote.profit)}</td>
+                    <td>
+                      {amount < 0 ? '−' : ''}
+                      {money(Math.abs(amount))}
+                    </td>
                   </tr>
-                )}
-                {quote.urgencySurcharge > 0 && (
-                  <tr>
-                    <th scope="row">{urgency?.name ?? 'Express'}</th>
-                    <td>{money(quote.urgencySurcharge)}</td>
-                  </tr>
-                )}
-                {quote.discount > 0 && (
-                  <tr className="lines__good">
-                    <th scope="row">
-                      Quantity discount
-                      <small>{quote.discountPercent}% off</small>
-                    </th>
-                    <td>−{money(quote.discount)}</td>
-                  </tr>
-                )}
-                {quote.minimumOrderTopUp > 0 && (
-                  <tr>
-                    <th scope="row">
-                      Minimum order
-                      <small>Orders start at {money(settings.minimumOrder)}</small>
-                    </th>
-                    <td>{money(quote.minimumOrderTopUp)}</td>
-                  </tr>
-                )}
-                {quote.tax > 0 && (
-                  <tr>
-                    <th scope="row">Tax ({settings.taxPercent}%)</th>
-                    <td>{money(quote.tax)}</td>
-                  </tr>
-                )}
+                ))}
                 <tr className="lines__total">
                   <th scope="row">Total</th>
                   <td>{money(quote.total)}</td>
@@ -293,17 +290,116 @@ export function QuotePanel(props: Props) {
       )}
 
       <div className="panel__actions no-print">
-        <button type="button" className="btn btn--primary" onClick={copy} disabled={!quote}>
-          Copy quote
-        </button>
-        <button type="button" className="btn btn--soft" onClick={() => window.print()} disabled={!quote}>
+        <button type="button" className="btn btn--primary" onClick={onPrint} disabled={!cq}>
+          <svg viewBox="0 0 20 20" aria-hidden="true">
+            <path d="M10 3v9m0 0-3.5-3.5M10 12l3.5-3.5M4 13v2.5A1.5 1.5 0 0 0 5.5 17h9a1.5 1.5 0 0 0 1.5-1.5V13" />
+          </svg>
           Save PDF
+        </button>
+        <button type="button" className="btn btn--soft" onClick={shareLink} disabled={!cq}>
+          <svg viewBox="0 0 20 20" aria-hidden="true">
+            <path d="M8.5 11.5a3.5 3.5 0 0 0 5 0l2.5-2.5a3.5 3.5 0 0 0-5-5l-1 1M11.5 8.5a3.5 3.5 0 0 0-5 0L4 11a3.5 3.5 0 0 0 5 5l1-1" />
+          </svg>
+          Share link
+        </button>
+        <button type="button" className="btn btn--soft" onClick={copyText} disabled={!cq}>
+          <svg viewBox="0 0 20 20" aria-hidden="true">
+            <path d="M7 7V4.5A1.5 1.5 0 0 1 8.5 3h7A1.5 1.5 0 0 1 17 4.5v7a1.5 1.5 0 0 1-1.5 1.5H13M4.5 7h7A1.5 1.5 0 0 1 13 8.5v7a1.5 1.5 0 0 1-1.5 1.5h-7A1.5 1.5 0 0 1 3 15.5v-7A1.5 1.5 0 0 1 4.5 7Z" />
+          </svg>
+          Copy text
         </button>
       </div>
       <p className="panel__status" role="status">
-        {copied}
+        {note}
       </p>
+
+      {/* Phones: keep the price in view while scrolling through options */}
+      <div className={`pricebar no-print${quote && !priceVisible ? ' pricebar--show' : ''}`} aria-hidden={!quote || priceVisible}>
+        <button type="button" className="pricebar__price" tabIndex={quote && !priceVisible ? 0 : -1} onClick={() => priceRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' })}>
+          <span className="pricebar__total">
+            {working && '≈ '}
+            {money(shownTotal)}
+          </span>
+          <span className="pricebar__sub">
+            {status.kind === 'working' ? 'Calculating exact price…' : status.kind === 'estimate' ? 'Estimate' : qty > 1 ? `${qty} parts · ${money(quote?.perUnit ?? 0)} each` : 'Exact price'}
+          </span>
+        </button>
+        <button type="button" className="btn btn--primary" tabIndex={quote && !priceVisible ? 0 : -1} onClick={shareLink} disabled={!cq}>
+          Share
+        </button>
+      </div>
     </aside>
+  );
+}
+
+function MaterialGroup({ label, items, selected, onPick }: { label: string | null; items: Material[]; selected: string | undefined; onPick: (id: string) => void }) {
+  if (!items.length) return null;
+  return (
+    <div className="mat-group">
+      {label && (
+        <span className="mat-group__label" aria-hidden="true">
+          {label}
+        </span>
+      )}
+      <div className="chips">
+        {items.map((m) => (
+          <label key={m.id} className="chip-opt">
+            <input type="radio" name="material" value={m.id} checked={selected === m.id} onChange={() => onPick(m.id)} aria-label={label ? `${m.name} (${label.toLowerCase()})` : undefined} />
+            <span>
+              <span className="chip-opt__dot" style={{ background: m.color }} aria-hidden="true" />
+              {m.name}
+            </span>
+          </label>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+const STEPS: { id: WorkStep; label: string }[] = [
+  { id: 'upload', label: 'Upload' },
+  { id: 'read', label: 'Read model' },
+  { id: 'slice', label: 'Slice' },
+];
+
+function WorkProgress({ step, pct }: { step: WorkStep; pct?: number }) {
+  const seconds = useStepClock(step);
+  const at = step === 'connect' ? 0 : STEPS.findIndex((s) => s.id === step);
+  const text =
+    step === 'connect'
+      ? 'Waking up the slicer'
+      : step === 'upload'
+        ? `Uploading${pct !== undefined ? ` ${Math.round(pct * 100)}%` : ''}`
+        : step === 'read'
+          ? 'Reading the model'
+          : 'Slicing with PrusaSlicer';
+  const hint =
+    step === 'connect' && seconds >= 4
+      ? 'The free server sleeps when nobody uses it. The first quote can take up to a minute.'
+      : step === 'slice' && seconds >= 20
+        ? 'Big or detailed models take a minute or two. The price above is a rough estimate until then.'
+        : null;
+
+  return (
+    <div className="work">
+      <ol className="work__steps" aria-label="Progress">
+        {STEPS.map((s, i) => (
+          <li key={s.id} data-state={i < at ? 'done' : i === at ? 'active' : 'todo'}>
+            <span className="work__dot" aria-hidden="true" />
+            {s.label}
+            <span className="visually-hidden">{i < at ? ' (done)' : i === at ? ' (in progress)' : ''}</span>
+          </li>
+        ))}
+      </ol>
+      <div className="work__bar" aria-hidden="true">
+        <span style={step === 'upload' && pct !== undefined ? { width: `${Math.max(4, pct * 100)}%` } : undefined} className={step === 'upload' && pct !== undefined ? '' : 'is-indeterminate'} />
+      </div>
+      <p className="work__text">
+        {text}
+        {seconds >= 2 && <span className="work__time"> · {fmtClock(seconds)}</span>}
+      </p>
+      {hint && <p className="work__hint">{hint}</p>}
+    </div>
   );
 }
 
@@ -311,23 +407,17 @@ function StatusBadge({ status }: { status: PriceStatus }) {
   switch (status.kind) {
     case 'exact':
       return (
-        <span className="badge badge--ok" title={status.slicer}>
+        <span className="badge badge--ok">
           <svg viewBox="0 0 16 16" aria-hidden="true">
             <path d="m3.5 8.5 3 3 6-7" />
           </svg>
-          Exact · sliced with PrusaSlicer
+          Exact price · sliced with PrusaSlicer
         </span>
       );
-    case 'slicing':
+    case 'working':
       return (
-        <span className="badge">
-          <span className="spinner spinner--sm" aria-hidden="true" /> Slicing…
-        </span>
-      );
-    case 'waiting':
-      return (
-        <span className="badge">
-          <span className="spinner spinner--sm" aria-hidden="true" /> {status.text}
+        <span className="badge badge--accent">
+          <span className="spinner spinner--sm" aria-hidden="true" /> Working out the exact price
         </span>
       );
     case 'estimate':
@@ -337,6 +427,68 @@ function StatusBadge({ status }: { status: PriceStatus }) {
         </span>
       );
     case 'resin':
-      return <span className="badge badge--ok">Calculated from model volume</span>;
+      return (
+        <span className="badge badge--ok">
+          <svg viewBox="0 0 16 16" aria-hidden="true">
+            <path d="m3.5 8.5 3 3 6-7" />
+          </svg>
+          Calculated from model volume
+        </span>
+      );
   }
+}
+
+/** Seconds since `step` last changed, ticking once a second. */
+function useStepClock(step: string): number {
+  const [start, setStart] = useState(() => ({ step, t: Date.now() }));
+  const [now, setNow] = useState(() => Date.now());
+  if (start.step !== step) setStart({ step, t: Date.now() });
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, []);
+  return Math.max(0, Math.floor((now - start.t) / 1000));
+}
+
+function fmtClock(s: number): string {
+  return s < 60 ? `${s} s` : `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+}
+
+/** Smoothly counts from the old value to the new one (instant with reduced motion). */
+function useTween(target: number, ms = 450): number {
+  const [value, setValue] = useState(target);
+  const from = useRef(target);
+  useEffect(() => {
+    const start = from.current;
+    if (start === target || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches || start === 0) {
+      from.current = target;
+      setValue(target);
+      return;
+    }
+    const t0 = performance.now();
+    let raf = 0;
+    const step = (t: number) => {
+      const k = Math.min(1, (t - t0) / ms);
+      const eased = 1 - (1 - k) ** 3;
+      const v = start + (target - start) * eased;
+      from.current = v;
+      setValue(v);
+      if (k < 1) raf = requestAnimationFrame(step);
+    };
+    raf = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(raf);
+  }, [target, ms]);
+  return value;
+}
+
+function useInView(ref: RefObject<HTMLElement | null>): boolean {
+  const [inView, setInView] = useState(true);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || typeof IntersectionObserver !== 'function') return;
+    const io = new IntersectionObserver(([e]) => setInView(e.isIntersecting), { rootMargin: '-60px 0px 0px 0px' });
+    io.observe(el);
+    return () => io.disconnect();
+  }, [ref]);
+  return inView;
 }

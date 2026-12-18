@@ -1,8 +1,10 @@
 import { useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import type { ServerState } from '../App';
 import type { Vec3 } from '../lib/geometry';
-import { DEFAULT_SETTINGS, mergeSettings, type Material, type PostProcessOption, type Process, type QuantityDiscount, type ShopSettings, type UrgencyOption } from '../lib/settings';
+import { DEFAULT_SETTINGS, isHexColor, mergeSettings, type Material, type PostProcessOption, type Process, type QuantityDiscount, type ShopSettings, type UrgencyOption } from '../lib/settings';
+import type { CustomerQuote } from '../lib/customerQuote';
 import { NumberField, SelectField, TextField } from './fields';
+import { QuoteDocument } from './QuoteDocument';
 
 interface Props {
   settings: ShopSettings;
@@ -13,6 +15,7 @@ interface Props {
 
 const TABS = [
   { id: 'pricing', label: 'Pricing' },
+  { id: 'brand', label: 'Quote & brand' },
   { id: 'printers', label: 'Printers' },
   { id: 'materials', label: 'Materials' },
   { id: 'extras', label: 'Extras' },
@@ -85,7 +88,6 @@ export function SettingsPage({ settings, onChange, saveFailed, server }: Props) 
         {tab === 'pricing' && (
           <>
             <Card title="Business">
-              <TextField label="Shop name" value={settings.shopName} onChange={(shopName) => set({ shopName })} hint="Shown on copied quotes." />
               <TextField label="Currency symbol" value={settings.currencySymbol} maxLength={4} onChange={(currencySymbol) => set({ currencySymbol })} />
               <NumberField label="Profit margin" suffix="%" value={settings.profitMarginPercent} min={0} max={1000} onChange={(profitMarginPercent) => set({ profitMarginPercent })} hint="Added on top of your cost." />
               <NumberField label="Minimum order" suffix={sym} value={settings.minimumOrder} min={0} onChange={(minimumOrder) => set({ minimumOrder })} />
@@ -100,6 +102,8 @@ export function SettingsPage({ settings, onChange, saveFailed, server }: Props) 
             </Card>
           </>
         )}
+
+        {tab === 'brand' && <BrandTab settings={settings} set={set} onStatus={setStatus} />}
 
         {tab === 'printers' && (
           <>
@@ -532,4 +536,182 @@ function useSettingsTab(): TabId {
   const hash = useSyncExternalStore(subscribe, () => window.location.hash);
   const id = hash.split('/')[2];
   return (TABS.find((t) => t.id === id)?.id ?? 'pricing') as TabId;
+}
+
+const BRAND_PRESETS = ['#4f46e5', '#2563eb', '#0891b2', '#059669', '#ea580c', '#e11d48', '#9333ea', '#27272a'];
+
+function BrandTab({ settings, set, onStatus }: { settings: ShopSettings; set: (patch: Partial<ShopSettings>) => void; onStatus: (s: string) => void }) {
+  const fileRef = useRef<HTMLInputElement>(null);
+  const [logoError, setLogoError] = useState('');
+  const [hexDraft, setHexDraft] = useState<string | null>(null);
+
+  const pickLogo = async (file: File) => {
+    setLogoError('');
+    try {
+      const logo = await logoDataUrl(file);
+      set({ logo });
+      onStatus('Logo updated.');
+    } catch (e) {
+      setLogoError(e instanceof Error ? e.message : 'Could not read that image.');
+    }
+  };
+
+  const sample: CustomerQuote = {
+    v: 1,
+    no: 'Q-000000-DEMO',
+    date: new Date().toISOString().slice(0, 10),
+    validDays: Math.max(0, Math.round(settings.quoteValidDays)),
+    shop: { name: settings.shopName.trim(), contact: settings.shopContact.trim(), color: settings.brandColor },
+    model: 'bracket.stl',
+    specs: [
+      ['Material', 'PLA'],
+      ['Quality', 'Standard · 0.2 mm layers'],
+      ['Print time', '2 h 30 min'],
+    ],
+    qty: 1,
+    currency: settings.currencySymbol,
+    lines: [['3D printing', 'PLA, standard quality', 240]],
+    total: 240,
+    perUnit: 240,
+    exact: true,
+    notes: settings.quoteNotes.trim(),
+  };
+
+  return (
+    <>
+      <Card title="Shop details" description="Printed at the top of every customer quote and PDF.">
+        <TextField label="Shop name" value={settings.shopName} onChange={(shopName) => set({ shopName })} />
+        <TextField label="Contact" value={settings.shopContact} maxLength={160} placeholder="Phone, email or address" onChange={(shopContact) => set({ shopContact })} />
+        <div className="field logo-field">
+          <span className="field__label" id="logo-label">
+            Logo
+          </span>
+          <div className="logo-field__row">
+            <span className="logo-field__preview">{settings.logo ? <img src={settings.logo} alt="Current logo" width="48" height="48" /> : <span aria-hidden="true">{(settings.shopName.trim() || 'P').charAt(0).toUpperCase()}</span>}</span>
+            <button type="button" className="btn btn--soft" onClick={() => fileRef.current?.click()} aria-describedby="logo-label">
+              {settings.logo ? 'Change' : 'Upload'}
+            </button>
+            {settings.logo && (
+              <button type="button" className="btn btn--link" onClick={() => set({ logo: '' })}>
+                Remove
+              </button>
+            )}
+            <input
+              ref={fileRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp,image/svg+xml"
+              className="visually-hidden"
+              tabIndex={-1}
+              aria-label="Logo image"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) pickLogo(f);
+                e.target.value = '';
+              }}
+            />
+          </div>
+          {logoError ? (
+            <p className="field__error" role="alert">
+              {logoError}
+            </p>
+          ) : (
+            <p className="field__hint">PNG, JPG, WebP or SVG. Square works best.</p>
+          )}
+        </div>
+      </Card>
+
+      <Card title="Brand colour" description="Used for buttons in the app and the accents on printed quotes.">
+        <fieldset className="brand-colors">
+          <legend className="visually-hidden">Brand colour</legend>
+          <div className="swatches">
+            {BRAND_PRESETS.map((c) => (
+              <label key={c} className="swatch-opt" title={c}>
+                <input type="radio" name="brand" value={c} checked={settings.brandColor.toLowerCase() === c} onChange={() => {
+                    setHexDraft(null);
+                    set({ brandColor: c });
+                  }} />
+                <span style={{ background: c }}>
+                  <span className="visually-hidden">{c}</span>
+                </span>
+              </label>
+            ))}
+            <label className="swatch-opt swatch-opt--custom" title="Custom colour">
+              <input type="color" value={settings.brandColor} onChange={(e) => {
+                  setHexDraft(null);
+                  set({ brandColor: e.target.value });
+                }} />
+              <span className="visually-hidden">Custom colour</span>
+            </label>
+          </div>
+          <div className="brand-colors__hex">
+            <TextField
+              label="Hex"
+              value={hexDraft ?? settings.brandColor}
+              maxLength={7}
+              onChange={(v) => {
+                const hex = v.startsWith('#') ? v : `#${v}`;
+                setHexDraft(v);
+                if (isHexColor(hex)) set({ brandColor: hex.toLowerCase() });
+              }}
+            />
+            {settings.brandColor !== DEFAULT_SETTINGS.brandColor && (
+              <button
+                type="button"
+                className="btn btn--link"
+                onClick={() => {
+                  setHexDraft(null);
+                  set({ brandColor: DEFAULT_SETTINGS.brandColor });
+                }}
+              >
+                Reset
+              </button>
+            )}
+          </div>
+        </fieldset>
+      </Card>
+
+      <Card title="Customer quotes">
+        <NumberField label="Valid for" suffix="days" value={settings.quoteValidDays} min={0} max={365} integer onChange={(quoteValidDays) => set({ quoteValidDays })} hint="0 leaves the expiry date off." />
+        <div className="card__full">
+          <TextField label="Notes and terms" rows={3} maxLength={600} value={settings.quoteNotes} onChange={(quoteNotes) => set({ quoteNotes })} hint="Printed at the bottom of the quote." />
+        </div>
+      </Card>
+
+      <section className="card" aria-labelledby="card-preview">
+        <h2 id="card-preview" className="card__title">
+          Preview
+        </h2>
+        <p className="card__desc">How the top of a customer quote looks.</p>
+        <div className="brand-preview" aria-hidden="true">
+          <QuoteDocument cq={sample} logo={settings.logo || undefined} className="quote-doc--screen quote-doc--mini" />
+        </div>
+      </section>
+    </>
+  );
+}
+
+/** Reads a logo and shrinks raster images to 256 px so settings stay small. */
+async function logoDataUrl(file: File): Promise<string> {
+  const okTypes = ['image/png', 'image/jpeg', 'image/webp', 'image/svg+xml'];
+  if (!okTypes.includes(file.type)) throw new Error('Use a PNG, JPG, WebP or SVG image.');
+  if (file.type === 'image/svg+xml') {
+    if (file.size > 100 * 1024) throw new Error('That SVG is over 100 KB. Use a simpler file or a PNG.');
+    return await new Promise<string>((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(String(r.result));
+      r.onerror = () => reject(new Error('Could not read that image.'));
+      r.readAsDataURL(file);
+    });
+  }
+  if (file.size > 10 * 1024 * 1024) throw new Error('That image is over 10 MB.');
+  const bitmap = await createImageBitmap(file).catch(() => {
+    throw new Error('Could not read that image.');
+  });
+  const k = Math.min(1, 256 / Math.max(bitmap.width, bitmap.height));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(bitmap.width * k));
+  canvas.height = Math.max(1, Math.round(bitmap.height * k));
+  canvas.getContext('2d')!.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  bitmap.close();
+  return canvas.toDataURL('image/png');
 }

@@ -75,6 +75,16 @@ export interface SlicerProfile {
 
 export interface ShopSettings {
   shopName: string;
+  /** Phone, email or address line printed on customer quotes. */
+  shopContact: string;
+  /** Small logo as a data: URL ('' = none). */
+  logo: string;
+  /** Accent colour for the app and printed quotes, #rrggbb. */
+  brandColor: string;
+  /** How many days a customer quote stays valid. */
+  quoteValidDays: number;
+  /** Terms printed at the bottom of customer quotes. */
+  quoteNotes: string;
   /** Your own PrusaSlicer config; null = the server's built-in profile. */
   slicerProfile: SlicerProfile | null;
   currencySymbol: string;
@@ -112,6 +122,11 @@ export const QUALITY_PRESETS: QualityPreset[] = [
 
 export const DEFAULT_SETTINGS: ShopSettings = {
   shopName: 'My print shop',
+  shopContact: '',
+  logo: '',
+  brandColor: '#4f46e5',
+  quoteValidDays: 14,
+  quoteNotes: 'Prices include material, printing and handling. Colours may vary slightly between batches.',
   slicerProfile: null,
   currencySymbol: '₹',
   labourRatePerHour: 300,
@@ -178,7 +193,7 @@ export function mergeSettings(saved: unknown): ShopSettings {
   if (!saved || typeof saved !== 'object') return structuredClone(DEFAULT_SETTINGS);
   const s = saved as Partial<ShopSettings>;
   const d = DEFAULT_SETTINGS;
-  return {
+  const merged: ShopSettings = {
     ...structuredClone(d),
     ...pickPrimitives(s, d),
     fdm: { ...d.fdm, ...(s.fdm ?? {}), buildVolume: { ...d.fdm.buildVolume, ...(s.fdm?.buildVolume ?? {}) } },
@@ -189,6 +204,13 @@ export function mergeSettings(saved: unknown): ShopSettings {
     urgency: Array.isArray(s.urgency) && s.urgency.length ? s.urgency : structuredClone(d.urgency),
     quantityDiscounts: Array.isArray(s.quantityDiscounts) ? s.quantityDiscounts : structuredClone(d.quantityDiscounts),
   };
+  if (!isHexColor(merged.brandColor)) merged.brandColor = d.brandColor;
+  if (merged.logo && !/^data:image\/(png|jpeg|webp|svg\+xml);base64,/.test(merged.logo)) merged.logo = '';
+  return merged;
+}
+
+export function isHexColor(v: unknown): v is string {
+  return typeof v === 'string' && /^#[0-9a-f]{6}$/i.test(v);
 }
 
 function migrateMaterial(m: Material & { speedFactor?: number }): Material {

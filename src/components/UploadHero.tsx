@@ -20,7 +20,7 @@ export function UploadHero({ onFile, onSample, server, error }: Props) {
       <h1 id="hero-title" className="hero__title">
         Instant 3D print quotes
       </h1>
-      <p className="hero__lead">Drop a model. It's sliced with your printer settings and priced in seconds.</p>
+      <p className="hero__lead">Exact prices from your own slicer settings, ready to send to your customer.</p>
 
       <div
         className={`drop${dragging ? ' drop--over' : ''}`}
@@ -74,6 +74,30 @@ export function UploadHero({ onFile, onSample, server, error }: Props) {
       <button type="button" className="btn btn--link" onClick={onSample}>
         No file handy? Try a sample model
       </button>
+
+      <ol className="how" aria-label="How it works">
+        <li>
+          <span className="how__n" aria-hidden="true">
+            1
+          </span>
+          <strong>Drop a model</strong>
+          <span>It's sliced on the server with your printer profile.</span>
+        </li>
+        <li>
+          <span className="how__n" aria-hidden="true">
+            2
+          </span>
+          <strong>Pick material and quality</strong>
+          <span>The price updates as you change options.</span>
+        </li>
+        <li>
+          <span className="how__n" aria-hidden="true">
+            3
+          </span>
+          <strong>Send the quote</strong>
+          <span>Save a branded PDF or share a link.</span>
+        </li>
+      </ol>
     </section>
   );
 }

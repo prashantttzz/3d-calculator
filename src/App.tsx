@@ -1,5 +1,8 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { flushSync } from 'react-dom';
 import { ModelStage, type PreviewState, type UploadState } from './components/ModelStage';
+import { viewerSnapshot } from './components/ModelViewer';
+import { QuoteDocument } from './components/QuoteDocument';
 import { QuotePanel, type PriceStatus } from './components/QuotePanel';
 import { SettingsPage } from './components/SettingsPage';
 import { ServerPill, UploadHero } from './components/UploadHero';
@@ -8,7 +11,9 @@ import type { MeshStats } from './lib/geometry';
 import { extensionOf, PREVIEW_EXTENSIONS, PREVIEW_LIMIT_BYTES, sampleModelFile, UPLOAD_EXTENSIONS, type UpAxis } from './lib/loadModel';
 import { parseLocally } from './lib/localParse';
 import { calculateQuote, findMaterial, fmtBytes, geometryFromStats, sliceRequestFor, UNIT_SCALE, type ModelGeometry, type QuoteOptions, type SliceResult } from './lib/pricing';
-import { loadSettings, saveSettings, type ShopSettings } from './lib/settings';
+import { buildCustomerQuote, decodeCustomerQuote, type CustomerQuote } from './lib/customerQuote';
+import { DEFAULT_SETTINGS, loadSettings, saveSettings, type ShopSettings } from './lib/settings';
+import { useBrandColor, useTheme } from './lib/theme';
 
 export type ServerState = { status: 'checking' } | { status: 'online'; maxUploadMb: number; slicer: string } | { status: 'offline'; error: string };
 
@@ -34,7 +39,10 @@ interface Job {
 type SliceState = { key: string; status: 'slicing' } | { key: string; status: 'done'; result: SliceResult } | { key: string; status: 'error'; error: string };
 
 export default function App() {
-  const route = useHashRoute();
+  const hashValue = useSyncExternalStore(subscribeHash, () => window.location.hash);
+  const route: 'quote' | 'settings' | 'shared' = hashValue.startsWith('#/settings') ? 'settings' : hashValue.startsWith('#/q/') ? 'shared' : 'quote';
+  const shared = useSharedQuote(route === 'shared' ? hashValue.slice(4) : null);
+  const [theme, toggleTheme] = useTheme();
   const [settings, setSettings] = useState<ShopSettings>(loadSettings);
   const [saveFailed, setSaveFailed] = useState(false);
   const [ownerView, setOwnerView] = useState(() => readStored(OWNER_KEY, '1') === '1');
@@ -49,6 +57,7 @@ export default function App() {
   const [upload, setUpload] = useState<UploadState>({ status: 'skipped' });
   const [serverModel, setServerModel] = useState<UploadResult | null>(null);
   const [slice, setSlice] = useState<SliceState | null>(null);
+  const [thumb, setThumb] = useState<string | null>(null);
   const sliceCache = useRef(new Map<string, SliceResult>());
   const jobCounter = useRef(0);
   /** Bumped to upload the same file again (the server forgot it after a restart). */
@@ -56,6 +65,7 @@ export default function App() {
   const reuploads = useRef(0);
 
   useEffect(() => setSaveFailed(!saveSettings(settings)), [settings]);
+  useBrandColor(route === 'shared' && shared.status === 'ready' ? shared.cq.shop.color : settings.brandColor);
   useEffect(() => writeStored(OWNER_KEY, ownerView ? '1' : '0'), [ownerView]);
   useEffect(() => {
     const { quantity: _q, scalePercent: _s, units: _u, ...remember } = options;
@@ -84,6 +94,7 @@ export default function App() {
     setLocalStats(null);
     setServerModel(null);
     setSlice(null);
+    setThumb(null);
     reuploads.current = 0;
     setOptions((o) => ({ ...o, scalePercent: 100, units: 'mm', quantity: 1 }));
     setJob({ id: ++jobCounter.current, file });
@@ -225,44 +236,74 @@ export default function App() {
   let status: PriceStatus;
   let problem: string | null = null;
   if (isResin) status = { kind: 'resin' };
-  else if (sliced) status = { kind: 'exact', slicer: sliced.slicer ?? 'PrusaSlicer' };
-  else if (server.status === 'checking') status = { kind: 'waiting', text: 'Connecting to slicer…' };
+  else if (sliced) status = { kind: 'exact' };
+  else if (server.status === 'checking') status = { kind: 'working', step: 'connect' };
   else if (server.status === 'offline') status = { kind: 'estimate', reason: 'slicer offline' };
-  else if (upload.status === 'uploading') status = { kind: 'waiting', text: `Uploading ${Math.round(upload.progress * 100)}%…` };
-  else if (upload.status === 'measuring') status = { kind: 'waiting', text: 'Reading model…' };
+  else if (upload.status === 'uploading') status = { kind: 'working', step: 'upload', pct: upload.progress };
+  else if (upload.status === 'measuring') status = { kind: 'working', step: 'read' };
   else if (upload.status === 'error') {
     status = { kind: 'estimate', reason: 'upload failed' };
     problem = upload.error;
   } else if (slice?.key === sliceKey && slice?.status === 'error') {
     status = { kind: 'estimate', reason: 'slicing failed' };
     problem = slice.error;
-  } else status = { kind: 'slicing' };
+  } else status = { kind: 'working', step: 'slice' };
+
+  const cq = useMemo<CustomerQuote | null>(() => (priced.quote && job ? buildCustomerQuote(priced.quote, options, settings, job.file.name) : null), [priced.quote, options, settings, job]);
+
+  const printQuote = () => {
+    // Grab a clean 3D thumbnail, render it into the printable quote, then print.
+    flushSync(() => setThumb(viewerSnapshot.current?.() ?? null));
+    window.print();
+  };
 
   const bed = isResin ? settings.resin.buildVolume : settings.fdm.buildVolume;
   const scaleToMm = UNIT_SCALE[options.units] * (options.scalePercent / 100);
 
+  const customName = settings.shopName.trim() && settings.shopName !== DEFAULT_SETTINGS.shopName ? settings.shopName.trim() : null;
+
   return (
     <div className="app">
       <header className="topbar no-print">
-        <a href="#/" className="brand">
-          <img src="/icon.svg" width="26" height="26" alt="" />
-          <span>Print Quote</span>
-        </a>
+        {route === 'shared' ? (
+          <span className="brand">{shared.status === 'ready' && shared.cq.shop.name ? shared.cq.shop.name : 'Quote'}</span>
+        ) : (
+          <a href="#/" className="brand">
+            {settings.logo ? <img src={settings.logo} width="28" height="28" alt="" className="brand__logo" /> : <img src="/icon.svg" width="26" height="26" alt="" />}
+            <span>{customName ?? 'Print Quote'}</span>
+          </a>
+        )}
         <div className="topbar__right">
           {job && route === 'quote' && <ServerPill server={server} />}
-          <nav aria-label="Main" className="nav">
-            <a href="#/" aria-current={route === 'quote' ? 'page' : undefined}>
-              Quote
-            </a>
-            <a href="#/settings" aria-current={route === 'settings' ? 'page' : undefined}>
-              Settings
-            </a>
-          </nav>
+          {route !== 'shared' && (
+            <nav aria-label="Main" className="nav">
+              <a href="#/" aria-current={route === 'quote' ? 'page' : undefined}>
+                Quote
+              </a>
+              <a href="#/settings" aria-current={route === 'settings' ? 'page' : undefined}>
+                Settings
+              </a>
+            </nav>
+          )}
+          <button type="button" className="icon-btn theme-btn" onClick={toggleTheme} aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'} title={theme === 'dark' ? 'Light theme' : 'Dark theme'}>
+            {theme === 'dark' ? (
+              <svg viewBox="0 0 20 20" aria-hidden="true">
+                <circle cx="10" cy="10" r="3.5" />
+                <path d="M10 2.5v1.5M10 16v1.5M2.5 10H4M16 10h1.5M4.7 4.7l1 1M14.3 14.3l1 1M4.7 15.3l1-1M14.3 5.7l1-1" />
+              </svg>
+            ) : (
+              <svg viewBox="0 0 20 20" aria-hidden="true">
+                <path d="M16.5 12.2A6.8 6.8 0 0 1 7.8 3.5a6.8 6.8 0 1 0 8.7 8.7Z" />
+              </svg>
+            )}
+          </button>
         </div>
       </header>
 
       <main className="main">
-        {route === 'settings' ? (
+        {route === 'shared' ? (
+          <SharedQuote state={shared} />
+        ) : route === 'settings' ? (
           <SettingsPage settings={settings} onChange={setSettings} saveFailed={saveFailed} server={server} />
         ) : !job ? (
           <UploadHero onFile={startJob} onSample={() => startJob(sampleModelFile())} server={server} error={heroError} />
@@ -286,6 +327,7 @@ export default function App() {
             />
             <QuotePanel
               quote={priced.quote}
+              cq={cq}
               quoteError={priced.error ?? (preview.status === 'none' && !serverModel && upload.status === 'skipped' ? preview.reason : null)}
               status={status}
               problem={problem}
@@ -296,11 +338,64 @@ export default function App() {
               settings={settings}
               ownerView={ownerView}
               onOwnerView={setOwnerView}
-              modelName={job.file.name}
+              onPrint={printQuote}
             />
+            {cq && <QuoteDocument cq={cq} logo={settings.logo || undefined} thumb={thumb} className="quote-doc--print" />}
           </div>
         )}
       </main>
+    </div>
+  );
+}
+
+type SharedState = { status: 'loading' } | { status: 'ready'; cq: CustomerQuote } | { status: 'error' };
+
+function useSharedQuote(data: string | null): SharedState {
+  const [state, setState] = useState<{ data: string; value: SharedState } | null>(null);
+  useEffect(() => {
+    if (!data) return;
+    let live = true;
+    Promise.resolve()
+      .then(() => decodeCustomerQuote(decodeURIComponent(data)))
+      .then(
+      (cq) => live && setState({ data, value: { status: 'ready', cq } }),
+      () => live && setState({ data, value: { status: 'error' } }),
+    );
+    return () => {
+      live = false;
+    };
+  }, [data]);
+  return state && state.data === data ? state.value : { status: 'loading' };
+}
+
+function SharedQuote({ state }: { state: SharedState }) {
+  if (state.status === 'loading') {
+    return (
+      <p className="shared__msg" role="status">
+        <span className="spinner" aria-hidden="true" /> Opening quote…
+      </p>
+    );
+  }
+  if (state.status === 'error') {
+    return (
+      <div className="shared__msg">
+        <h1>This quote link doesn't work</h1>
+        <p>It may have been cut off when it was copied. Ask the shop to send it again.</p>
+        <a className="btn btn--soft" href="#/">
+          Make a new quote
+        </a>
+      </div>
+    );
+  }
+  return (
+    <div className="shared">
+      <h1 className="visually-hidden">Quote {state.cq.no}</h1>
+      <QuoteDocument cq={state.cq} className="quote-doc--screen" />
+      <div className="shared__actions no-print">
+        <button type="button" className="btn btn--primary" onClick={() => window.print()}>
+          Save PDF
+        </button>
+      </div>
     </div>
   );
 }
@@ -369,9 +464,4 @@ function readJson(key: string): Partial<QuoteOptions> {
 function subscribeHash(cb: () => void) {
   window.addEventListener('hashchange', cb);
   return () => window.removeEventListener('hashchange', cb);
-}
-
-function useHashRoute(): 'quote' | 'settings' {
-  const hash = useSyncExternalStore(subscribeHash, () => window.location.hash);
-  return hash.startsWith('#/settings') ? 'settings' : 'quote';
 }

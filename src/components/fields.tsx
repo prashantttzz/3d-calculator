@@ -95,9 +95,12 @@ interface TextFieldProps {
   hideLabel?: boolean;
   maxLength?: number;
   hint?: ReactNode;
+  /** Several lines (a textarea). */
+  rows?: number;
+  placeholder?: string;
 }
 
-export function TextField({ label, value, onChange, hideLabel, maxLength = 80, hint }: TextFieldProps) {
+export function TextField({ label, value, onChange, hideLabel, maxLength = 80, hint, rows, placeholder }: TextFieldProps) {
   const id = useId();
   return (
     <div className={`field${hideLabel ? ' field--bare' : ''}`}>
@@ -105,7 +108,11 @@ export function TextField({ label, value, onChange, hideLabel, maxLength = 80, h
         {label}
       </label>
       <div className="field__control">
-        <input id={id} type="text" value={value} maxLength={maxLength} autoComplete="off" aria-describedby={hint ? `${id}-msg` : undefined} onChange={(e) => onChange(e.target.value)} />
+        {rows ? (
+          <textarea id={id} value={value} rows={rows} maxLength={maxLength} placeholder={placeholder} aria-describedby={hint ? `${id}-msg` : undefined} onChange={(e) => onChange(e.target.value)} />
+        ) : (
+          <input id={id} type="text" value={value} maxLength={maxLength} placeholder={placeholder} autoComplete="off" aria-describedby={hint ? `${id}-msg` : undefined} onChange={(e) => onChange(e.target.value)} />
+        )}
       </div>
       {hint && <p id={`${id}-msg`} className="field__hint">{hint}</p>}
     </div>

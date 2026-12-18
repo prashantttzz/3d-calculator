@@ -13,7 +13,22 @@ interface ModelViewerProps {
   scale: number;
   bed: Vec3;
   label: string;
+  /** Camera preset; bump `n` to apply the same one again. */
+  view: { name: ViewName; n: number };
+  autoRotate: boolean;
 }
+
+export type ViewName = 'iso' | 'front' | 'side' | 'top';
+
+const VIEW_DIRS: Record<ViewName, THREE.Vector3> = {
+  iso: new THREE.Vector3(0.75, 0.55, 1).normalize(),
+  front: new THREE.Vector3(0, 0.12, 1).normalize(),
+  side: new THREE.Vector3(1, 0.12, 0).normalize(),
+  top: new THREE.Vector3(0, 1, 0.0001).normalize(),
+};
+
+/** The mounted viewer's snapshot function, for the printed quote's thumbnail. */
+export const viewerSnapshot: { current: (() => string | null) | null } = { current: null };
 
 const OVERHANG_COLOR = new THREE.Color('#e0413a');
 
@@ -28,7 +43,7 @@ interface Stage {
   render: () => void;
 }
 
-export function ModelViewer({ positions, overhangMask, showOverhangs, color, scale, bed, label }: ModelViewerProps) {
+export function ModelViewer({ positions, overhangMask, showOverhangs, color, scale, bed, label, view, autoRotate }: ModelViewerProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<Stage | null>(null);
   const [webglError, setWebglError] = useState<string | null>(null);
@@ -140,23 +155,79 @@ export function ModelViewer({ positions, overhangMask, showOverhangs, color, sca
     stage.holder.add(stage.bed);
   }, [color, overhangMask, showOverhangs, scale, bed]);
 
-  // Re-frame the camera only when the model or its size changes, not on colour changes.
+  // Re-frame the camera when the model, its size or the chosen view changes (not on colour changes).
   useEffect(() => {
     const stage = stageRef.current;
     if (!stage?.mesh) return;
-    stage.mesh.geometry.computeBoundingSphere();
-    const sphere = stage.mesh.geometry.boundingSphere!;
-    const radius = Math.max(sphere.radius * scale, 5);
-    const target = new THREE.Vector3(0, sphere.center.z * scale, 0); // holder maps Z→Y
-    const dist = radius / Math.sin(THREE.MathUtils.degToRad(stage.camera.fov / 2)) * 1.4;
-    stage.camera.position.copy(target).add(new THREE.Vector3(0.75, 0.55, 1).normalize().multiplyScalar(dist));
-    stage.camera.near = dist / 100;
-    stage.camera.far = dist * 100;
-    stage.camera.updateProjectionMatrix();
-    stage.controls.target.copy(target);
-    stage.controls.update();
+    frame(stage, scale, VIEW_DIRS[view.name]);
     stage.render();
-  }, [positions, scale]);
+  }, [positions, scale, view]);
+
+  // Slow turntable spin.
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage || !autoRotate) return;
+    stage.controls.autoRotate = true;
+    stage.controls.autoRotateSpeed = 1.6;
+    let raf = 0;
+    let last = performance.now();
+    const tick = (t: number) => {
+      stage.controls.update((t - last) / 1000); // fires 'change', which renders
+      last = t;
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => {
+      cancelAnimationFrame(raf);
+      stage.controls.autoRotate = false;
+    };
+  }, [autoRotate]);
+
+  // Clean three-quarter shot without the bed, for the printed quote.
+  useEffect(() => {
+    const snap = () => {
+      const stage = stageRef.current;
+      if (!stage?.mesh) return null;
+      const { camera, controls } = stage;
+      const pos = camera.position.clone();
+      const target = controls.target.clone();
+      const near = camera.near;
+      const far = camera.far;
+      const { renderer } = stage;
+      const size = renderer.getSize(new THREE.Vector2());
+      const ratio = renderer.getPixelRatio();
+      const aspect = camera.aspect;
+      if (stage.bed) stage.bed.visible = false;
+      // Square shot for the thumbnail.
+      renderer.setPixelRatio(1);
+      renderer.setSize(480, 480, false);
+      camera.aspect = 1;
+      frame(stage, scale, VIEW_DIRS.iso, 1.05);
+      stage.render();
+      let url: string | null = null;
+      try {
+        url = renderer.domElement.toDataURL('image/png');
+      } catch {
+        url = null;
+      }
+      if (stage.bed) stage.bed.visible = true;
+      renderer.setPixelRatio(ratio);
+      renderer.setSize(size.x, size.y, false);
+      camera.aspect = aspect;
+      camera.position.copy(pos);
+      camera.near = near;
+      camera.far = far;
+      camera.updateProjectionMatrix();
+      controls.target.copy(target);
+      controls.update();
+      stage.render();
+      return url;
+    };
+    viewerSnapshot.current = snap;
+    return () => {
+      if (viewerSnapshot.current === snap) viewerSnapshot.current = null;
+    };
+  }, [scale]);
 
   useEffect(() => {
     stageRef.current?.render();
@@ -168,6 +239,21 @@ export function ModelViewer({ positions, overhangMask, showOverhangs, color, sca
       {webglError && <p className="viewer__fallback">{webglError}</p>}
     </div>
   );
+}
+
+function frame(stage: Stage, scale: number, dir: THREE.Vector3, tight = 1.4) {
+  const mesh = stage.mesh!;
+  mesh.geometry.computeBoundingSphere();
+  const sphere = mesh.geometry.boundingSphere!;
+  const radius = Math.max(sphere.radius * scale, 5);
+  const target = new THREE.Vector3(0, sphere.center.z * scale, 0); // holder maps Z→Y
+  const dist = (radius / Math.sin(THREE.MathUtils.degToRad(stage.camera.fov / 2))) * tight;
+  stage.camera.position.copy(target).add(dir.clone().multiplyScalar(dist));
+  stage.camera.near = dist / 100;
+  stage.camera.far = dist * 100;
+  stage.camera.updateProjectionMatrix();
+  stage.controls.target.copy(target);
+  stage.controls.update();
 }
 
 function makeBed(bed: Vec3): THREE.Group {

@@ -6,6 +6,11 @@ Upload a customer's model (STL, 3MF, OBJ or STEP), pick material, quality, stren
 and get a price. Filament jobs are **sliced with PrusaSlicer**, so weight and print time are the
 same numbers your slicer gives.
 
+Send the result to your customer as a **branded PDF** (your logo, colour, contact, quote number,
+valid-until date and a 3D thumbnail) or a **share link**. Set these up in Settings → Quote & brand.
+Share links carry the quote inside the URL (nothing is stored on the server), so they work forever
+but are a snapshot: the quote number lets you check a price against your own records.
+
 ## Run it
 
 Needs Node 20+ and PrusaSlicer (`sudo apt install prusa-slicer` on Ubuntu/Debian).
