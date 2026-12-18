@@ -1,0 +1,19 @@
+# Render Blueprint for the slicer server (PrusaSlicer + API).
+# The web app is hosted on Vercel; set ALLOWED_ORIGINS to its URL.
+services:
+  - type: web
+    name: print-quote-slicer
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: ALLOWED_ORIGINS
+        value: https://*.vercel.app
+      - key: MAX_UPLOAD_MB
+        value: "100"
+      - key: MAX_JOBS
+        value: "1"
+      - key: MODEL_TTL_HOURS
+        value: "6"

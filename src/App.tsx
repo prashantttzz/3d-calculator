@@ -3,7 +3,7 @@ import { ModelStage, type PreviewState, type UploadState } from './components/Mo
 import { QuotePanel, type PriceStatus } from './components/QuotePanel';
 import { SettingsPage } from './components/SettingsPage';
 import { ServerPill, UploadHero } from './components/UploadHero';
-import { getHealth, sliceModel, uploadModel, type UploadResult } from './lib/api';
+import { ApiError, getHealth, sliceModel, uploadModel, type UploadResult } from './lib/api';
 import type { MeshStats } from './lib/geometry';
 import { extensionOf, PREVIEW_EXTENSIONS, PREVIEW_LIMIT_BYTES, sampleModelFile, UPLOAD_EXTENSIONS, type UpAxis } from './lib/loadModel';
 import { parseLocally } from './lib/localParse';
@@ -51,6 +51,9 @@ export default function App() {
   const [slice, setSlice] = useState<SliceState | null>(null);
   const sliceCache = useRef(new Map<string, SliceResult>());
   const jobCounter = useRef(0);
+  /** Bumped to upload the same file again (the server forgot it after a restart). */
+  const [uploadNonce, setUploadNonce] = useState(0);
+  const reuploads = useRef(0);
 
   useEffect(() => setSaveFailed(!saveSettings(settings)), [settings]);
   useEffect(() => writeStored(OWNER_KEY, ownerView ? '1' : '0'), [ownerView]);
@@ -81,6 +84,7 @@ export default function App() {
     setLocalStats(null);
     setServerModel(null);
     setSlice(null);
+    reuploads.current = 0;
     setOptions((o) => ({ ...o, scalePercent: 100, units: 'mm', quantity: 1 }));
     setJob({ id: ++jobCounter.current, file });
   };
@@ -143,7 +147,7 @@ export default function App() {
       live = false;
       task.abort();
     };
-  }, [job, serverOnline]);
+  }, [job, serverOnline, uploadNonce]);
 
   // ---- Slice whenever something that changes the G-code changes ------------------------
   const sliceReq = useMemo(() => sliceRequestFor(options, settings, up), [options, settings, up]);
@@ -166,7 +170,15 @@ export default function App() {
           setSlice({ key: sliceKey, status: 'done', result });
         },
         (e: Error) => {
-          if (e.name !== 'AbortError') setSlice({ key: sliceKey, status: 'error', error: e.message });
+          if (e.name === 'AbortError') return;
+          if (e instanceof ApiError && e.status === 410 && reuploads.current < 2) {
+            // The server restarted and lost the file: send it again quietly.
+            reuploads.current++;
+            setServerModel(null);
+            setUploadNonce((n) => n + 1);
+            return;
+          }
+          setSlice({ key: sliceKey, status: 'error', error: e.message });
         },
       );
     }, 350);

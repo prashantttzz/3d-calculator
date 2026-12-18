@@ -1,6 +1,12 @@
 import type { Vec3 } from './geometry';
 import type { SliceRequest, SliceResult } from './pricing';
 
+/**
+ * Where the slicer server lives. Empty = same origin (local dev via the Vite proxy, or one server).
+ * On Vercel set VITE_API_URL to the Render URL, e.g. https://print-quote-slicer.onrender.com
+ */
+const API = (import.meta.env.VITE_API_URL ?? '').replace(/\/+$/, '');
+
 export class ApiError extends Error {
   constructor(message: string, readonly status: number) {
     super(message);
@@ -35,7 +41,7 @@ async function parse<T>(res: Response): Promise<T> {
 }
 
 export async function getHealth(signal?: AbortSignal): Promise<Health> {
-  const res = await fetch('/api/health', { signal });
+  const res = await fetch(`${API}/api/health`, { signal });
   return parse<Health>(res);
 }
 
@@ -43,7 +49,7 @@ export async function getHealth(signal?: AbortSignal): Promise<Health> {
 export function uploadModel(file: File, onProgress: (fraction: number) => void): { promise: Promise<UploadResult>; abort: () => void } {
   const xhr = new XMLHttpRequest();
   const promise = new Promise<UploadResult>((resolve, reject) => {
-    xhr.open('POST', `/api/models?name=${encodeURIComponent(file.name)}`);
+    xhr.open('POST', `${API}/api/models?name=${encodeURIComponent(file.name)}`);
     xhr.setRequestHeader('content-type', 'application/octet-stream');
     xhr.upload.onprogress = (e) => e.lengthComputable && onProgress(e.loaded / e.total);
     xhr.onload = () => {
@@ -64,7 +70,7 @@ export function uploadModel(file: File, onProgress: (fraction: number) => void):
 }
 
 export async function sliceModel(modelId: string, req: SliceRequest, profile: string | null, signal?: AbortSignal): Promise<SliceResult> {
-  const res = await fetch('/api/slice', {
+  const res = await fetch(`${API}/api/slice`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ modelId, ...req, profile }),

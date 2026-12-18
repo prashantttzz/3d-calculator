@@ -20,6 +20,8 @@ const UPLOAD_DIR = path.join(DATA_DIR, 'models');
 const MAX_UPLOAD_BYTES = Number(process.env.MAX_UPLOAD_MB || 2048) * 1024 * 1024;
 const MODEL_TTL_MS = Number(process.env.MODEL_TTL_HOURS || 24) * 3600_000;
 const DIST = path.join(root, 'dist');
+/** Sites allowed to call this API from a browser, e.g. https://my-app.vercel.app (comma separated, * = any). */
+const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '').split(',').map((s) => s.trim().replace(/\/+$/, '')).filter(Boolean);
 const EXTENSIONS = ['stl', 'obj', '3mf', 'step', 'stp', 'amf'];
 const MODEL_ID = new RegExp(`^[a-f0-9]{64}\\.(${EXTENSIONS.join('|')})$`);
 
@@ -32,9 +34,23 @@ const infoCache = new Map();
 const sliceCache = new Map();
 const inFlight = new Map();
 
+function corsHeaders(req) {
+  const origin = req.headers.origin;
+  if (!origin) return {};
+  const allowed = ALLOWED_ORIGINS.includes('*') || ALLOWED_ORIGINS.includes(origin) || ALLOWED_ORIGINS.some((o) => o.startsWith('*.') && origin.endsWith(o.slice(1)));
+  if (!allowed) return {};
+  return {
+    'access-control-allow-origin': origin,
+    'access-control-allow-methods': 'GET, POST, OPTIONS',
+    'access-control-allow-headers': 'content-type',
+    'access-control-max-age': '86400',
+    vary: 'Origin',
+  };
+}
+
 function send(res, status, body) {
   const json = JSON.stringify(body);
-  res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+  res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store', ...(res.cors || {}) });
   res.end(json);
 }
 
@@ -186,6 +202,11 @@ async function serveStatic(req, res, url) {
 
 const server = createServer(async (req, res) => {
   const url = new URL(req.url || '/', 'http://localhost');
+  res.cors = corsHeaders(req);
+  if (req.method === 'OPTIONS') {
+    res.writeHead(res.cors['access-control-allow-origin'] ? 204 : 403, res.cors);
+    return res.end();
+  }
   try {
     if (url.pathname === '/api/health' && req.method === 'GET') {
       return send(res, 200, { ok: Boolean(version), slicer: version, maxUploadMb: Math.round(MAX_UPLOAD_BYTES / 1024 / 1024), formats: EXTENSIONS });
@@ -203,5 +224,5 @@ const server = createServer(async (req, res) => {
 server.requestTimeout = 0; // big uploads on slow connections
 server.headersTimeout = 60_000;
 server.listen(PORT, HOST, () => {
-  console.log(`Quote server on http://${HOST}:${PORT}  ·  slicer: ${version ?? 'MISSING'}  ·  upload limit ${Math.round(MAX_UPLOAD_BYTES / 1024 / 1024)} MB`);
+  console.log(`Quote server on http://${HOST}:${PORT}  ·  slicer: ${version ?? 'MISSING'}  ·  upload limit ${Math.round(MAX_UPLOAD_BYTES / 1024 / 1024)} MB  ·  CORS: ${ALLOWED_ORIGINS.join(', ') || 'same origin only'}`);
 });
