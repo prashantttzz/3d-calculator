@@ -33,6 +33,21 @@ Or with Docker (PrusaSlicer included): `docker build -t print-quote . && docker 
 | `MODEL_TTL_HOURS` | `24` | Uploaded models are deleted after this long unused |
 | `SLICER_BIN` | `prusa-slicer` | Path to the PrusaSlicer binary |
 
+## Hosting (Vercel + Render)
+
+| Part | Where | URL |
+|---|---|---|
+| Web app | Vercel project `print-quote` | https://print-quote-nine.vercel.app |
+| Slicer server | Render service `print-quote-slicer` (Docker, free plan, Singapore) | https://print-quote-slicer.onrender.com |
+
+Both redeploy automatically on every push to `main`.
+
+- Vercel env: `VITE_API_URL=https://print-quote-slicer.onrender.com`
+- Render env: `ALLOWED_ORIGINS=https://print-quote-nine.vercel.app`, `MAX_UPLOAD_MB=100`, `MAX_JOBS=1`, `MODEL_TTL_HOURS=6`
+  (add any custom domain to `ALLOWED_ORIGINS`, comma separated)
+- Free plan: the server sleeps after 15 idle minutes (first request waits ~1 min) and has a small
+  CPU share, so a detailed model takes 1–2 min to slice. Starter/Standard plans are much faster.
+
 ## How big a file can it handle?
 
 Default limit: **2 GB**, which you can change with `MAX_UPLOAD_MB`. The server streams uploads straight to disk, so the file size
