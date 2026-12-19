@@ -65,6 +65,31 @@ export function QuoteDocument({ cq, logo, thumb, className = '' }: Props) {
         </div>
       </section>
 
+      {cq.parts && cq.parts.length > 0 && (
+        <table className="quote-doc__lines quote-doc__parts">
+          <caption className="visually-hidden">Files in this quote</caption>
+          <thead>
+            <tr>
+              <th scope="col">File</th>
+              <th scope="col">Qty</th>
+              {cq.parts.some((p) => p.price !== null) && <th scope="col">Price</th>}
+            </tr>
+          </thead>
+          <tbody>
+            {cq.parts.map((p, i) => (
+              <tr key={`${p.name}-${i}`}>
+                <th scope="row">
+                  {p.name}
+                  {p.detail && <small>{p.detail}</small>}
+                </th>
+                <td>{p.qty}</td>
+                {p.price !== null && <td>{money(p.price)}</td>}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+
       <table className="quote-doc__lines">
         <caption className="visually-hidden">Price</caption>
         {cq.lines.length > 0 && (
@@ -93,7 +118,7 @@ export function QuoteDocument({ cq, logo, thumb, className = '' }: Props) {
           <tr>
             <th scope="row">
               Total
-              {cq.qty > 1 && <small>{money(cq.perUnit)} each</small>}
+              {cq.qty > 1 && !cq.parts && <small>{money(cq.perUnit)} each</small>}
             </th>
             <td>{money(cq.total)}</td>
           </tr>

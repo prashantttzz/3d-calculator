@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { analyzeTriangles } from './geometry';
-import { calculateQuote, fitsBuildVolume, geometryFromStats, sliceRequestFor, type QuoteOptions } from './pricing';
+import { calculateOrder, calculateQuote, fitsBuildVolume, geometryFromStats, sliceRequestFor, type QuoteOptions } from './pricing';
 import { DEFAULT_SETTINGS, mergeSettings } from './settings';
 
 /** Outward-facing axis-aligned box as a triangle soup. */
@@ -78,7 +78,7 @@ describe('calculateQuote', () => {
   it('estimates a 20 mm PLA cube sensibly', () => {
     const q = calculateQuote(cube, baseOpts, DEFAULT_SETTINGS);
     // shell 2400 × 3 × 0.45 = 3240, infill (8000-3240) × 20% = 952 → 4192 mm³ × 1.24 × 1.05
-    expect(q.gramsPerPart).toBeCloseTo(4.192 * 1.24 * 1.03, 3);
+    expect(q.parts[0].gramsPerPart).toBeCloseTo(4.192 * 1.24 * 1.03, 3);
     expect(q.source).toBe('estimate');
     expect(q.printHours).toBeGreaterThan(0.15);
     expect(q.printHours).toBeLessThan(0.6);
@@ -99,21 +99,21 @@ describe('calculateQuote', () => {
     expect(calculateQuote(cube, { ...baseOpts, quantity: 50, infillPercent: 100 }, DEFAULT_SETTINGS).total).toBeGreaterThan(base.total);
     expect(calculateQuote(cube, { ...baseOpts, quantity: 50, qualityId: 'fine' }, DEFAULT_SETTINGS).printHours).toBeGreaterThan(base.printHours);
     const big = calculateQuote(cube, { ...baseOpts, quantity: 50, scalePercent: 200 }, DEFAULT_SETTINGS);
-    expect(big.modelVolumeCm3).toBeCloseTo(64, 6);
+    expect(big.parts[0].modelVolumeCm3).toBeCloseTo(64, 6);
   });
 
   it('converts file units', () => {
     const tiny = geometryFromStats(analyzeTriangles(box(2, 2, 2)));
     const q = calculateQuote(tiny, { ...baseOpts, units: 'cm' }, DEFAULT_SETTINGS);
-    expect(q.size.x).toBeCloseTo(20, 6);
-    expect(q.modelVolumeCm3).toBeCloseTo(8, 6);
+    expect(q.parts[0].size.x).toBeCloseTo(20, 6);
+    expect(q.parts[0].modelVolumeCm3).toBeCloseTo(8, 6);
   });
 
   it('prints resin parts side by side on one plate', () => {
     const q = calculateQuote(cube, { ...baseOpts, materialId: 'resin-std', quantity: 10 }, DEFAULT_SETTINGS);
-    expect(q.partsPerPlate).toBeGreaterThanOrEqual(10);
-    expect(q.plates).toBe(1);
-    expect(q.filamentMetresPerPart).toBeNull();
+    expect(q.parts[0].partsPerPlate).toBeGreaterThanOrEqual(10);
+    expect(q.parts[0].plates).toBe(1);
+    expect(q.parts[0].filamentMetresPerPart).toBeNull();
   });
 
   it('applies the minimum order', () => {
@@ -135,15 +135,15 @@ describe('slicer results', () => {
   it('uses the slicer weight and time when given', () => {
     const q = calculateQuote(cube, baseOpts, DEFAULT_SETTINGS, sliced);
     expect(q.source).toBe('slicer');
-    expect(q.gramsPerPart).toBeCloseTo(10 * 1.03, 6);
-    expect(q.printHoursPerPart).toBeCloseTo(1, 6);
+    expect(q.parts[0].gramsPerPart).toBeCloseTo(10 * 1.03, 6);
+    expect(q.parts[0].printHoursPerPart).toBeCloseTo(1, 6);
     expect(q.printHours).toBeCloseTo(1 + DEFAULT_SETTINGS.fdm.heatupMinutes / 60, 6);
-    expect(q.layerCount).toBe(100); // 0.2 first layer + 99 × 0.2
+    expect(q.parts[0].layerCount).toBe(100); // 0.2 first layer + 99 × 0.2
   });
 
   it('heats up once per plate, not once per part', () => {
     const q = calculateQuote(cube, { ...baseOpts, quantity: 4 }, DEFAULT_SETTINGS, sliced);
-    expect(q.plates).toBe(1);
+    expect(q.parts[0].plates).toBe(1);
     expect(q.printHours).toBeCloseTo(4 + DEFAULT_SETTINGS.fdm.heatupMinutes / 60, 6);
   });
 
@@ -166,21 +166,92 @@ describe('slicer results', () => {
     // A slower hot end makes the offline estimate slower too.
     const fast = calculateQuote(cube, baseOpts, DEFAULT_SETTINGS);
     const limited = calculateQuote(cube, baseOpts, { ...DEFAULT_SETTINGS, fdm: { ...DEFAULT_SETTINGS.fdm, maxFlow: 2 } });
-    expect(limited.printHoursPerPart).toBeGreaterThan(fast.printHoursPerPart);
+    expect(limited.parts[0].printHoursPerPart).toBeGreaterThan(fast.parts[0].printHoursPerPart);
   });
 
   it('adjusts the slicer time to the real printer', () => {
     const s = { ...DEFAULT_SETTINGS, fdm: { ...DEFAULT_SETTINGS.fdm, timeAdjustPercent: 10 } };
     const q = calculateQuote(cube, baseOpts, s, sliced);
-    expect(q.printHoursPerPart).toBeCloseTo(1.1, 6);
-    expect(q.gramsPerPart).toBeCloseTo(10 * 1.03, 6);
+    expect(q.parts[0].printHoursPerPart).toBeCloseTo(1.1, 6);
+    expect(q.parts[0].gramsPerPart).toBeCloseTo(10 * 1.03, 6);
   });
 
   it('prices material per gram', () => {
     const q = calculateQuote(cube, baseOpts, DEFAULT_SETTINGS, sliced);
-    const line = q.lines.find((l) => l.key === 'material')!;
+    const line = q.lines.find((l) => l.key.startsWith('material'))!;
     expect(line.amount).toBeCloseTo(10 * 1.03 * 1.1, 6);
     expect(line.detail).toContain('1.10/g');
+  });
+});
+
+describe('orders with several files', () => {
+  const cube = geometryFromStats(analyzeTriangles(box(20, 20, 20)));
+  const small = geometryFromStats(analyzeTriangles(box(10, 10, 5)));
+  const sliced = { grams: 10, filamentMm: 3350, printSeconds: 3600, firstLayerHeight: 0.2 };
+  const slicedSmall = { grams: 2, filamentMm: 670, printSeconds: 900, firstLayerHeight: 0.2 };
+  const s = { ...DEFAULT_SETTINGS, minimumOrder: 0 };
+
+  it('counts setup once and shares the plate heat-up', () => {
+    const a = calculateQuote(cube, baseOpts, s, sliced);
+    const b = calculateQuote(small, { ...baseOpts, quantity: 3 }, s, slicedSmall);
+    const order = calculateOrder(
+      [
+        { geo: cube, options: baseOpts, sliced, name: 'a.stl' },
+        { geo: small, options: { ...baseOpts, quantity: 3 }, sliced: slicedSmall, name: 'b.stl' },
+      ],
+      s,
+      'standard',
+    );
+    expect(order.qty).toBe(4);
+    expect(order.source).toBe('slicer');
+    // One heat-up for the shared plate, not two.
+    expect(order.printHours).toBeCloseTo(1 + 0.75 + s.fdm.heatupMinutes / 60, 6);
+    // Cheaper than two separate orders: one setup, one heat-up.
+    expect(order.total).toBeLessThan(a.total + b.total);
+    const setup = (s.setupMinutesPerJob / 60) * s.labourRatePerHour;
+    expect(a.productionCost + b.productionCost - order.productionCost).toBeGreaterThan(setup * 0.99);
+  });
+
+  it('splits the total across the files', () => {
+    const order = calculateOrder(
+      [
+        { geo: cube, options: { ...baseOpts, quantity: 2 }, sliced },
+        { geo: small, options: { ...baseOpts, materialId: 'petg' }, sliced: slicedSmall },
+        { geo: small, options: { ...baseOpts, materialId: 'resin-std' } },
+      ],
+      { ...s, taxPercent: 18 },
+      'express',
+    );
+    expect(order.parts.reduce((a, p) => a + p.price, 0)).toBeCloseTo(order.total, 6);
+    expect(order.parts[0].price).toBeGreaterThan(order.parts[1].price);
+    expect(order.parts[0].perUnit).toBeCloseTo(order.parts[0].price / 2, 6);
+    expect(order.lines.filter((l) => l.key.startsWith('material-')).map((l) => l.label)).toEqual(['PLA', 'PETG', 'Standard resin']);
+    expect(order.source).toBe('estimate');
+  });
+
+  it('uses the total number of pieces for the quantity discount', () => {
+    const items = [0, 1, 2, 3, 4].map(() => ({ geo: small, options: baseOpts, sliced: slicedSmall }));
+    expect(calculateOrder(items, s, 'standard').discountPercent).toBe(5);
+  });
+
+  it('labels warnings with the file name', () => {
+    const order = calculateOrder(
+      [
+        { geo: cube, options: { ...baseOpts, scalePercent: 2000 }, name: 'huge.stl' },
+        { geo: small, options: baseOpts, name: 'ok.stl' },
+      ],
+      s,
+      'standard',
+    );
+    expect(order.warnings[0]).toMatch(/^huge\.stl: Too big/);
+  });
+
+  it('prints resin parts of one material on shared plates', () => {
+    const resin = { ...baseOpts, materialId: 'resin-std' };
+    const one = calculateQuote(cube, resin, s);
+    const both = calculateOrder([{ geo: cube, options: resin }, { geo: small, options: resin }], s, 'standard');
+    // The small part rides along on the cube's plate: no extra printer time.
+    expect(both.printHours).toBeCloseTo(one.printHours, 6);
   });
 });
 

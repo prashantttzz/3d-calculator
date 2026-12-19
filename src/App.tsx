@@ -1,20 +1,18 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { flushSync } from 'react-dom';
-import { ModelStage, type PreviewState, type UploadState } from './components/ModelStage';
+import { ModelStage } from './components/ModelStage';
 import { viewerSnapshot } from './components/ModelViewer';
 import { QuoteDocument } from './components/QuoteDocument';
-import { QuotePanel, type PriceStatus } from './components/QuotePanel';
+import { QuotePanel, type PartRow, type PriceStatus } from './components/QuotePanel';
 import { SettingsPage } from './components/SettingsPage';
 import { ServerPill, UploadHero } from './components/UploadHero';
-import { ApiError, getHealth, getSliceProgress, newJobId, sliceModel, uploadModel, type SliceProgress, type UploadResult } from './lib/api';
-import type { MeshStats } from './lib/geometry';
+import { getHealth } from './lib/api';
 import { extensionOf, PREVIEW_EXTENSIONS, PREVIEW_LIMIT_BYTES, sampleModelFile, UPLOAD_EXTENSIONS, type UpAxis } from './lib/loadModel';
-import { parseLocally } from './lib/localParse';
-import { calculateQuote, findMaterial, fmtBytes, geometryFromStats, sliceRequestFor, UNIT_SCALE, type ModelGeometry, type QuoteOptions, type SliceResult } from './lib/pricing';
+import { calculateOrder, findMaterial, fmtBytes, splitCents, UNIT_SCALE, type QuoteOptions, type SliceResult } from './lib/pricing';
 import { buildCustomerQuote, decodeCustomerQuote, type CustomerQuote } from './lib/customerQuote';
 import { DEFAULT_SETTINGS, loadSettings, saveSettings, type ShopSettings } from './lib/settings';
 import { useBrandColor, useTheme } from './lib/theme';
-import { useCreep } from './lib/useCreep';
+import { PartRunner, type Part, type PartView } from './PartRunner';
 
 export type ServerState = { status: 'checking' } | { status: 'online'; maxUploadMb: number; slicer: string } | { status: 'offline'; error: string };
 
@@ -32,12 +30,8 @@ const DEFAULT_OPTIONS: QuoteOptions = {
 const OPTIONS_KEY = 'print-quote:options:v2';
 const OWNER_KEY = 'print-quote:owner-view';
 
-interface Job {
-  id: number;
-  file: File;
-}
-
-type SliceState = { key: string; status: 'slicing'; jobId: string } | { key: string; status: 'done'; result: SliceResult } | { key: string; status: 'error'; error: string };
+/** Options that follow the selected file to every file while "same settings" is on. */
+const SHARED_KEYS = ['materialId', 'qualityId', 'infillPercent', 'supports', 'postProcessId'] as const;
 
 export default function App() {
   const hashValue = useSyncExternalStore(subscribeHash, () => window.location.hash);
@@ -47,245 +41,189 @@ export default function App() {
   const [settings, setSettings] = useState<ShopSettings>(loadSettings);
   const [saveFailed, setSaveFailed] = useState(false);
   const [ownerView, setOwnerView] = useState(() => readStored(OWNER_KEY, '1') === '1');
-  const [options, setOptions] = useState<QuoteOptions>(() => ({ ...DEFAULT_OPTIONS, ...readJson(OPTIONS_KEY), quantity: 1, scalePercent: 100, units: 'mm' }));
+  /** Remembered choices, used for new files. */
+  const [defaults, setDefaults] = useState<QuoteOptions>(() => ({ ...DEFAULT_OPTIONS, ...readJson(OPTIONS_KEY), quantity: 1, scalePercent: 100, units: 'mm' }));
   const server = useServer();
 
-  const [job, setJob] = useState<Job | null>(null);
+  const [parts, setParts] = useState<Part[]>([]);
+  const [views, setViews] = useState<Record<number, PartView>>({});
+  const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [linked, setLinked] = useState(true);
   const [heroError, setHeroError] = useState<string | null>(null);
-  const [up, setUp] = useState<UpAxis>('z');
-  const [preview, setPreview] = useState<PreviewState>({ status: 'loading' });
-  const [localStats, setLocalStats] = useState<MeshStats | null>(null);
-  const [upload, setUpload] = useState<UploadState>({ status: 'skipped' });
-  const [serverModel, setServerModel] = useState<UploadResult | null>(null);
-  const [slice, setSlice] = useState<SliceState | null>(null);
+  const [addNotice, setAddNotice] = useState<string | null>(null);
   const [thumb, setThumb] = useState<string | null>(null);
   const sliceCache = useRef(new Map<string, SliceResult>());
-  const jobCounter = useRef(0);
-  /** Bumped to upload the same file again (the server forgot it after a restart). */
-  const [uploadNonce, setUploadNonce] = useState(0);
-  const reuploads = useRef(0);
+  const partCounter = useRef(0);
 
   useEffect(() => setSaveFailed(!saveSettings(settings)), [settings]);
   useBrandColor(route === 'shared' && shared.status === 'ready' ? shared.cq.shop.color : settings.brandColor);
   useEffect(() => writeStored(OWNER_KEY, ownerView ? '1' : '0'), [ownerView]);
   useEffect(() => {
-    const { quantity: _q, scalePercent: _s, units: _u, ...remember } = options;
+    const { quantity: _q, scalePercent: _s, units: _u, ...remember } = defaults;
     writeStored(OPTIONS_KEY, JSON.stringify(remember));
-  }, [options]);
+  }, [defaults]);
 
-  const serverOnline = server.status === 'online';
+  const selected = parts.find((p) => p.id === selectedId) ?? parts[0] ?? null;
+  const multi = parts.length > 1;
 
-  // ---- Start a new job ----------------------------------------------------------------
-  const startJob = (file: File) => {
-    const ext = extensionOf(file.name);
-    if (!UPLOAD_EXTENSIONS.includes(ext)) {
-      setHeroError(`"${file.name}" isn't a 3D model file. Use STL, 3MF, OBJ or STEP.`);
+  // ---- Add files -------------------------------------------------------------------------
+  const addFiles = (files: File[], replace: boolean) => {
+    const errors: string[] = [];
+    const ok: File[] = [];
+    for (const file of files) {
+      const ext = extensionOf(file.name);
+      if (!UPLOAD_EXTENSIONS.includes(ext)) errors.push(`"${file.name}" isn't a 3D model file. Use STL, 3MF, OBJ or STEP.`);
+      else if (server.status === 'online' && file.size > server.maxUploadMb * 1024 * 1024) errors.push(`"${file.name}" is ${fmtBytes(file.size)}. The server accepts files up to ${server.maxUploadMb} MB.`);
+      else if (server.status !== 'online' && (!PREVIEW_EXTENSIONS.includes(ext) || file.size > PREVIEW_LIMIT_BYTES))
+        errors.push(`"${file.name}": ${ext === '.step' || ext === '.stp' ? 'STEP files' : 'files this large'} need the slicer server, and it isn't reachable right now.`);
+      else ok.push(file);
+    }
+    const error = errors.length ? (errors.length > 2 ? `${errors.slice(0, 2).join(' ')} (+${errors.length - 2} more)` : errors.join(' ')) : null;
+    if (!ok.length) {
+      if (replace || !parts.length) setHeroError(error);
+      else setAddNotice(error);
       return;
     }
-    if (server.status === 'online' && file.size > server.maxUploadMb * 1024 * 1024) {
-      setHeroError(`"${file.name}" is ${fmtBytes(file.size)}. The server accepts files up to ${server.maxUploadMb} MB.`);
-      return;
-    }
-    if (!serverOnline && (!PREVIEW_EXTENSIONS.includes(ext) || file.size > PREVIEW_LIMIT_BYTES)) {
-      setHeroError(`${ext === '.step' || ext === '.stp' ? 'STEP files' : 'Files this large'} need the slicer server, and it isn't reachable right now.`);
-      return;
-    }
+    const base = selected?.options ?? defaults;
+    const fresh: Part[] = ok.map((file) => ({
+      id: ++partCounter.current,
+      file,
+      up: extensionOf(file.name) === '.obj' ? 'y' : 'z',
+      options: { ...base, quantity: 1, scalePercent: 100, units: 'mm' },
+    }));
     setHeroError(null);
-    setUp(ext === '.obj' ? 'y' : 'z');
-    setLocalStats(null);
-    setServerModel(null);
-    setSlice(null);
+    setAddNotice(error);
     setThumb(null);
-    reuploads.current = 0;
-    setOptions((o) => ({ ...o, scalePercent: 100, units: 'mm', quantity: 1 }));
-    setJob({ id: ++jobCounter.current, file });
+    if (replace) {
+      setParts(fresh);
+      setViews({});
+    } else {
+      setParts((ps) => [...ps, ...fresh]);
+    }
+    setSelectedId(fresh[0].id);
   };
 
-  // ---- Local preview (Web Worker) -------------------------------------------------------
-  useEffect(() => {
-    if (!job) return;
-    const { file } = job;
-    const ext = extensionOf(file.name);
-    if (!PREVIEW_EXTENSIONS.includes(ext)) {
-      setPreview({ status: 'none', reason: 'No 3D preview for STEP files. The slicer still measures and prices it.' });
-      return;
-    }
-    if (file.size > PREVIEW_LIMIT_BYTES) {
-      setPreview({ status: 'none', reason: `Preview is off for files over ${fmtBytes(PREVIEW_LIMIT_BYTES)} to keep the browser fast. The slicer still handles it.` });
-      return;
-    }
-    setPreview({ status: 'loading' });
-    const task = parseLocally(file, up, settings.overhangAngle);
-    let live = true;
-    task.promise.then(
-      (m) => {
-        if (!live) return;
-        setLocalStats(m.stats);
-        setPreview({ status: 'ready', positions: m.positions, overhangMask: m.stats.overhangMask });
-        // Tiny models are almost always in cm.
-        if (Math.max(m.stats.size.x, m.stats.size.y, m.stats.size.z) < 2) setOptions((o) => ({ ...o, units: 'cm' }));
-      },
-      (e: Error) => {
-        if (!live) return;
-        setLocalStats(null);
-        setPreview({ status: 'none', reason: e.message.startsWith('Could not read') ? 'The browser could not read this file for a preview.' : `Preview unavailable: ${e.message}` });
-      },
+  const removePart = (id: number) => {
+    const i = parts.findIndex((p) => p.id === id);
+    const rest = parts.filter((p) => p.id !== id);
+    setParts(rest);
+    setViews(({ [id]: _gone, ...v }) => v);
+    if (selectedId === id) setSelectedId(rest[Math.min(i, rest.length - 1)]?.id ?? null);
+    setAddNotice(null);
+  };
+
+  const clearAll = () => {
+    setParts([]);
+    setViews({});
+    setSelectedId(null);
+    setAddNotice(null);
+  };
+
+  const changeOptions = (patch: Partial<QuoteOptions>) => {
+    if (!selected) return;
+    const sharedPatch: Partial<QuoteOptions> = {};
+    for (const k of SHARED_KEYS) if (k in patch) Object.assign(sharedPatch, { [k]: patch[k] });
+    // Turnaround is for the whole order.
+    if ('urgencyId' in patch) sharedPatch.urgencyId = patch.urgencyId;
+    const others: Partial<QuoteOptions> = linked ? sharedPatch : 'urgencyId' in patch ? { urgencyId: patch.urgencyId } : {};
+    setParts((ps) =>
+      ps.map((p) => {
+        if (p.id === selected.id) return { ...p, options: { ...p.options, ...patch } };
+        return Object.keys(others).length ? { ...p, options: { ...p.options, ...others } } : p;
+      }),
     );
-    return () => {
-      live = false;
-      task.cancel();
-    };
-  }, [job, up, settings.overhangAngle]);
+    setDefaults((d) => ({ ...d, ...sharedPatch }));
+  };
 
-  // ---- Upload to the slicer server -------------------------------------------------------
-  useEffect(() => {
-    if (!job) return;
-    if (!serverOnline) {
-      setUpload({ status: 'skipped' });
-      return;
-    }
-    setUpload({ status: 'uploading', progress: 0 });
-    const task = uploadModel(job.file, (f) => setUpload(f >= 1 ? { status: 'measuring' } : { status: 'uploading', progress: f }));
-    let live = true;
-    task.promise.then(
-      (r) => {
-        if (!live) return;
-        setServerModel(r);
-        setUpload({ status: 'done' });
-      },
-      (e: Error) => live && setUpload({ status: 'error', error: e.message }),
-    );
-    return () => {
-      live = false;
-      task.abort();
-    };
-  }, [job, serverOnline, uploadNonce]);
+  const changeLinked = (on: boolean) => {
+    setLinked(on);
+    if (!on || !selected) return;
+    const pick: Partial<QuoteOptions> = {};
+    for (const k of SHARED_KEYS) Object.assign(pick, { [k]: selected.options[k] });
+    setParts((ps) => ps.map((p) => ({ ...p, options: { ...p.options, ...pick } })));
+  };
 
-  // ---- Slice whenever something that changes the G-code changes ------------------------
-  const sliceReq = useMemo(() => sliceRequestFor(options, settings, up), [options, settings, up]);
-  const profile = settings.slicerProfile?.ini ?? null;
-  const sliceKey = serverModel && sliceReq ? `${serverModel.id}|${JSON.stringify(sliceReq)}|${hash(profile ?? '')}` : null;
+  const setUp = (up: UpAxis) => selected && setParts((ps) => ps.map((p) => (p.id === selected.id ? { ...p, up } : p)));
 
-  useEffect(() => {
-    if (!sliceKey || !serverModel || !sliceReq) return;
-    const cached = sliceCache.current.get(sliceKey);
-    if (cached) {
-      setSlice({ key: sliceKey, status: 'done', result: cached });
-      return;
-    }
-    const ctrl = new AbortController();
-    const timer = window.setTimeout(() => {
-      const jobId = newJobId();
-      setSlice({ key: sliceKey, status: 'slicing', jobId });
-      sliceModel(serverModel.id, sliceReq, profile, ctrl.signal, jobId).then(
-        (result) => {
-          sliceCache.current.set(sliceKey, result);
-          setSlice({ key: sliceKey, status: 'done', result });
-        },
-        (e: Error) => {
-          if (e.name === 'AbortError') return;
-          if (e instanceof ApiError && e.status === 410 && reuploads.current < 2) {
-            // The server restarted and lost the file: send it again quietly.
-            reuploads.current++;
-            setServerModel(null);
-            setUploadNonce((n) => n + 1);
-            return;
-          }
-          setSlice({ key: sliceKey, status: 'error', error: e.message });
-        },
-      );
-    }, 350);
-    return () => {
-      window.clearTimeout(timer);
-      ctrl.abort();
-    };
-    // sliceKey captures serverModel, sliceReq and profile
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sliceKey]);
+  const onView = useCallback((id: number, view: PartView) => setViews((v) => ({ ...v, [id]: view })), []);
+  const onTiny = useCallback((id: number) => setParts((ps) => ps.map((p) => (p.id === id ? { ...p, options: { ...p.options, units: 'cm' } } : p))), []);
 
-  // ---- Live slicer progress (polled while a slice runs) ----------------------------------
-  const [sliceProgress, setSliceProgress] = useState<{ jobId: string; p: SliceProgress } | null>(null);
-  const slicingJob = slice?.status === 'slicing' && slice.key === sliceKey ? slice.jobId : null;
-  useEffect(() => {
-    if (!slicingJob) return;
-    const ctrl = new AbortController();
-    let timer = 0;
-    const poll = async () => {
-      try {
-        const p = await getSliceProgress(slicingJob, ctrl.signal);
-        setSliceProgress({ jobId: slicingJob, p });
-      } catch {
-        /* not started yet, or an older server without progress: keep the indeterminate bar */
-      }
-      if (!ctrl.signal.aborted) timer = window.setTimeout(poll, 700);
-    };
-    timer = window.setTimeout(poll, 400);
-    return () => {
-      ctrl.abort();
-      window.clearTimeout(timer);
-    };
-  }, [slicingJob]);
-  const liveSlice = sliceProgress && sliceProgress.jobId === slicingJob ? sliceProgress.p : null;
-  const slicePct = useCreep(liveSlice && !liveSlice.queued ? liveSlice.pct : null);
-
-  // ---- Price ---------------------------------------------------------------------------
-  const geometry = useMemo<ModelGeometry | null>(() => {
-    if (localStats) {
-      const g = geometryFromStats(localStats);
-      return g.watertight === null && serverModel ? { ...g, watertight: serverModel.info.manifold } : g;
-    }
-    if (serverModel) {
-      const s = serverModel.info.size;
-      return {
-        volume: serverModel.info.volume,
-        size: up === 'y' ? { x: s.x, y: s.z, z: s.y } : s,
-        surfaceArea: null,
-        supportColumnVolume: null,
-        watertight: serverModel.info.manifold,
-        badEdges: 0,
-      };
-    }
-    return null;
-  }, [localStats, serverModel, up]);
-
-  const sliced = slice && slice.key === sliceKey && slice.status === 'done' ? slice.result : null;
+  // ---- Price -----------------------------------------------------------------------------
+  const ready = parts.filter((p) => views[p.id]?.geometry);
+  const urgencyId = parts[0]?.options.urgencyId ?? defaults.urgencyId;
   const priced = useMemo(() => {
-    if (!geometry) return { quote: null, error: null };
+    if (!ready.length) return { quote: null, error: null };
     try {
-      return { quote: calculateQuote(geometry, options, settings, sliced), error: null };
+      const quote = calculateOrder(
+        ready.map((p) => ({ geo: views[p.id].geometry!, options: p.options, sliced: views[p.id].sliced, name: p.file.name })),
+        settings,
+        urgencyId,
+      );
+      for (const p of parts) if (views[p.id]?.failed) quote.warnings.push(`${p.file.name} couldn't be read, so it isn't in the price. ${views[p.id].failed}`);
+      return { quote, error: null };
     } catch (e) {
       return { quote: null, error: e instanceof Error ? e.message : 'Could not work out the price.' };
     }
-  }, [geometry, options, settings, sliced]);
+    // ready is derived from parts and views
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [parts, views, settings, urgencyId]);
 
-  const material = findMaterial(settings, options.materialId);
-  const isResin = material?.process === 'resin';
-  let status: PriceStatus;
-  let problem: string | null = null;
-  if (isResin) status = { kind: 'resin' };
-  else if (sliced) status = { kind: 'exact' };
-  else if (server.status === 'checking') status = { kind: 'working', step: 'connect' };
-  else if (server.status === 'offline') status = { kind: 'estimate', reason: 'slicer offline' };
-  else if (upload.status === 'uploading') status = { kind: 'working', step: 'upload', pct: upload.progress };
-  else if (upload.status === 'measuring') status = { kind: 'working', step: 'read' };
-  else if (upload.status === 'error') {
-    status = { kind: 'estimate', reason: 'upload failed' };
-    problem = upload.error;
-  } else if (slice?.key === sliceKey && slice?.status === 'error') {
-    status = { kind: 'estimate', reason: 'slicing failed' };
-    problem = slice.error;
-  } else status = { kind: 'working', step: 'slice', pct: slicePct !== null ? slicePct / 100 : undefined, stage: liveSlice?.stage, queued: liveSlice?.queued };
+  const selView = selected ? views[selected.id] : undefined;
+  const selIndex = selected ? ready.findIndex((p) => p.id === selected.id) : -1;
+  const selQuote = priced.quote && selIndex >= 0 ? priced.quote.parts[selIndex] : null;
 
-  const cq = useMemo<CustomerQuote | null>(() => (priced.quote && job ? buildCustomerQuote(priced.quote, options, settings, job.file.name) : null), [priced.quote, options, settings, job]);
+  // One file: its own progress. Several: how far the whole order is.
+  let status: PriceStatus = selView?.status ?? { kind: 'working', step: 'connect' };
+  let problem = selView?.problem ?? null;
+  if (multi) {
+    const all = parts.map((p) => views[p.id]?.status ?? ({ kind: 'working', step: 'connect' } as PriceStatus));
+    const working = all.filter((s) => s.kind === 'working');
+    const done = all.length - working.length;
+    if (working.length) {
+      const progress = all.reduce((a, s) => a + partProgress(s), 0) / all.length;
+      status = { kind: 'working', step: 'slice', pct: progress, files: { done, total: all.length } };
+    } else if (all.some((s) => s.kind === 'estimate')) {
+      const n = all.filter((s) => s.kind === 'estimate').length;
+      status = { kind: 'estimate', reason: `${n} of ${all.length} files not sliced` };
+    } else status = all.every((s) => s.kind === 'resin') ? { kind: 'resin' } : { kind: 'exact' };
+    problem = selView?.problem ? `${selected!.file.name}: ${selView.problem}` : null;
+  }
+
+  const cq = useMemo<CustomerQuote | null>(
+    () => (priced.quote ? buildCustomerQuote(priced.quote, ready.map((p) => ({ name: p.file.name, options: p.options })), settings) : null),
+    // ready is derived from parts and views
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [priced.quote, settings],
+  );
 
   const printQuote = () => {
-    // Grab a clean 3D thumbnail, render it into the printable quote, then print.
-    flushSync(() => setThumb(viewerSnapshot.current?.() ?? null));
+    // One file: grab a clean 3D thumbnail for the printable quote, then print.
+    flushSync(() => setThumb(multi ? null : (viewerSnapshot.current?.() ?? null)));
     window.print();
   };
 
-  const bed = isResin ? settings.resin.buildVolume : settings.fdm.buildVolume;
-  const scaleToMm = UNIT_SCALE[options.units] * (options.scalePercent / 100);
+  const selMaterial = selected ? findMaterial(settings, selected.options.materialId) : undefined;
+  const bed = selMaterial?.process === 'resin' ? settings.resin.buildVolume : settings.fdm.buildVolume;
+  const scaleToMm = selected ? UNIT_SCALE[selected.options.units] * (selected.options.scalePercent / 100) : 1;
+  const selStatus = selView?.status;
+
+  const rowPrices = priced.quote ? splitCents(priced.quote.parts.map((q) => q.price), priced.quote.total) : [];
+  const partRows: PartRow[] = parts.map((p) => {
+    const v = views[p.id];
+    const i = ready.findIndex((r) => r.id === p.id);
+    const q = priced.quote && i >= 0 ? priced.quote.parts[i] : null;
+    return {
+      id: p.id,
+      name: p.file.name,
+      qty: Math.max(1, Math.floor(p.options.quantity)),
+      color: findMaterial(settings, p.options.materialId)?.color ?? '#888',
+      material: findMaterial(settings, p.options.materialId)?.name ?? '',
+      grams: q?.gramsPerPart ?? null,
+      price: q ? rowPrices[i] : null,
+      status: v?.failed ? { kind: 'estimate', reason: 'not readable' } : (v?.status ?? { kind: 'working', step: 'connect' }),
+      failed: v?.failed ?? null,
+    };
+  });
 
   const customName = settings.shopName.trim() && settings.shopName !== DEFAULT_SETTINGS.shopName ? settings.shopName.trim() : null;
 
@@ -301,7 +239,7 @@ export default function App() {
           </a>
         )}
         <div className="topbar__right">
-          {job && route === 'quote' && <ServerPill server={server} />}
+          {selected && route === 'quote' && <ServerPill server={server} />}
           {route !== 'shared' && (
             <nav aria-label="Main" className="nav">
               <a href="#/" aria-current={route === 'quote' ? 'page' : undefined}>
@@ -332,43 +270,56 @@ export default function App() {
           <SharedQuote state={shared} />
         ) : route === 'settings' ? (
           <SettingsPage settings={settings} onChange={setSettings} saveFailed={saveFailed} server={server} />
-        ) : !job ? (
-          <UploadHero onFile={startJob} onSample={() => startJob(sampleModelFile())} server={server} error={heroError} />
+        ) : !selected ? (
+          <UploadHero onFiles={(files) => addFiles(files, true)} onSample={() => addFiles([sampleModelFile()], true)} server={server} error={heroError} />
         ) : (
           <div className="workspace">
-            <h1 className="visually-hidden">Quote for {job.file.name}</h1>
+            <h1 className="visually-hidden">Quote for {multi ? `${parts.length} files` : selected.file.name}</h1>
+            {parts.map((p) => (
+              <PartRunner key={p.id} part={p} server={server} settings={settings} sliceCache={sliceCache.current} onView={onView} onTiny={onTiny} />
+            ))}
             <ModelStage
-              name={job.file.name}
-              bytes={job.file.size}
-              preview={preview}
-              upload={upload}
-              slicing={status.kind === 'working' && status.step === 'slice' ? { pct: status.pct, queued: status.queued ?? 0 } : null}
-              dims={priced.quote?.size ?? null}
-              volumeCm3={priced.quote?.modelVolumeCm3 ?? null}
-              watertight={geometry?.watertight ?? null}
-              triangles={localStats?.triangleCount ?? serverModel?.info.triangles ?? null}
-              color={material?.color ?? '#888'}
+              key={selected.id}
+              name={selected.file.name}
+              bytes={selected.file.size}
+              preview={selView?.preview ?? { status: 'loading' }}
+              upload={selView?.upload ?? { status: 'skipped' }}
+              slicing={selStatus?.kind === 'working' && selStatus.step === 'slice' ? { pct: selStatus.pct, queued: selStatus.queued ?? 0 } : null}
+              dims={selQuote?.size ?? null}
+              volumeCm3={selQuote?.modelVolumeCm3 ?? null}
+              watertight={selView?.geometry?.watertight ?? null}
+              triangles={selView?.localStats?.triangleCount ?? selView?.serverModel?.info.triangles ?? null}
+              color={selMaterial?.color ?? '#888'}
               scaleToMm={scaleToMm}
               bed={bed}
-              onReplace={startJob}
-              onClear={() => setJob(null)}
+              position={multi ? { index: parts.indexOf(selected) + 1, total: parts.length } : null}
+              onAdd={(files) => addFiles(files, false)}
+              onClear={clearAll}
             />
             <QuotePanel
               quote={priced.quote}
+              part={selQuote}
               cq={cq}
-              quoteError={priced.error ?? (preview.status === 'none' && !serverModel && upload.status === 'skipped' ? preview.reason : null)}
+              quoteError={priced.error ?? (!multi ? (selView?.failed ?? null) : null)}
               status={status}
               problem={problem}
-              options={options}
-              onChange={(patch) => setOptions((o) => ({ ...o, ...patch }))}
-              up={up}
+              options={selected.options}
+              onChange={changeOptions}
+              up={selected.up}
               onUp={setUp}
               settings={settings}
               ownerView={ownerView}
               onOwnerView={setOwnerView}
               onPrint={printQuote}
+              files={
+                multi
+                  ? { rows: partRows, selectedId: selected.id, onSelect: setSelectedId, onRemove: removePart, linked, onLinked: changeLinked, notice: addNotice }
+                  : null
+              }
+              onAddFiles={(files) => addFiles(files, false)}
+              addNotice={multi ? null : addNotice}
             />
-            {cq && <QuoteDocument cq={cq} logo={settings.logo || undefined} thumb={thumb} className="quote-doc--print" />}
+            {cq && <QuoteDocument cq={cq} logo={settings.logo || undefined} thumb={multi ? null : thumb} className="quote-doc--print" />}
           </div>
         )}
       </main>
@@ -458,10 +409,13 @@ function useServer(): ServerState {
   return state;
 }
 
-function hash(s: string): string {
-  let h = 5381;
-  for (let i = 0; i < s.length; i++) h = (h * 33) ^ s.charCodeAt(i);
-  return (h >>> 0).toString(36);
+/** 0–1: how far one file is from having its exact price. */
+function partProgress(s: PriceStatus): number {
+  if (s.kind !== 'working') return 1;
+  if (s.step === 'connect') return 0;
+  if (s.step === 'upload') return 0.2 * (s.pct ?? 0);
+  if (s.step === 'read') return 0.25;
+  return s.queued ? 0.3 : 0.3 + 0.7 * (s.pct ?? 0);
 }
 
 function readStored(key: string, fallback: string): string {

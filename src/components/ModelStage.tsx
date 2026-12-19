@@ -30,7 +30,9 @@ interface Props {
   color: string;
   scaleToMm: number;
   bed: Vec3;
-  onReplace: (file: File) => void;
+  /** "2 of 5" when the order has several files. */
+  position: { index: number; total: number } | null;
+  onAdd: (files: File[]) => void;
   onClear: () => void;
 }
 
@@ -56,8 +58,8 @@ export function ModelStage(p: Props) {
       onDrop={(e) => {
         e.preventDefault();
         setDragging(false);
-        const f = e.dataTransfer.files[0];
-        if (f) p.onReplace(f);
+        const files = [...e.dataTransfer.files];
+        if (files.length) p.onAdd(files);
       }}
     >
       {p.upload.status === 'uploading' && (
@@ -102,7 +104,7 @@ export function ModelStage(p: Props) {
           <span className="stage__name" title={p.name}>
             {p.name}
           </span>
-          <span className="stage__meta">{fmtBytes(p.bytes)}{p.triangles ? ` · ${p.triangles.toLocaleString()} triangles` : ''}</span>
+          <span className="stage__meta">{p.position ? `File ${p.position.index} of ${p.position.total} · ` : ''}{fmtBytes(p.bytes)}{p.triangles ? ` · ${p.triangles.toLocaleString()} triangles` : ''}</span>
         </div>
         <div className="stage__actions">
           {ready && (
@@ -113,13 +115,13 @@ export function ModelStage(p: Props) {
               <span className="icon-btn__text">Supports</span>
             </button>
           )}
-          <button type="button" className="icon-btn" onClick={() => inputRef.current?.click()} title="Replace model">
+          <button type="button" className="icon-btn" onClick={() => inputRef.current?.click()} title="Add more files to this quote">
             <svg viewBox="0 0 20 20" aria-hidden="true">
-              <path d="M4 10a6 6 0 0 1 10.2-4.3L16 7.5M16 3.5v4h-4M16 10a6 6 0 0 1-10.2 4.3L4 12.5M4 16.5v-4h4" />
+              <path d="M10 4v12M4 10h12" />
             </svg>
-            <span className="icon-btn__text">Replace</span>
+            <span className="icon-btn__text">Add files</span>
           </button>
-          <button type="button" className="icon-btn" onClick={p.onClear} aria-label="Close model and start a new quote" title="New quote">
+          <button type="button" className="icon-btn" onClick={p.onClear} aria-label="Close all files and start a new quote" title="New quote">
             <svg viewBox="0 0 20 20" aria-hidden="true">
               <path d="M5 5l10 10M15 5 5 15" />
             </svg>
@@ -128,12 +130,13 @@ export function ModelStage(p: Props) {
             ref={inputRef}
             type="file"
             accept={UPLOAD_EXTENSIONS.join(',')}
+            multiple
             className="visually-hidden"
             tabIndex={-1}
-            aria-label="Replacement model file"
+            aria-label="More model files"
             onChange={(e) => {
-              const f = e.target.files?.[0];
-              if (f) p.onReplace(f);
+              const files = [...(e.target.files ?? [])];
+              if (files.length) p.onAdd(files);
               e.target.value = '';
             }}
           />

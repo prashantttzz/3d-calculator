@@ -1,4 +1,4 @@
-import { fmtHours, fmtMoney, fmtNum, type Quote, type QuoteOptions } from './pricing';
+import { fmtHours, fmtMoney, fmtNum, splitCents, type Quote, type QuoteOptions } from './pricing';
 import { isHexColor, QUALITY_PRESETS, type ShopSettings } from './settings';
 
 /**
@@ -17,6 +17,8 @@ export interface CustomerQuote {
   model: string;
   /** Label/value pairs: material, quality, size… */
   specs: [string, string][];
+  /** Orders with several files: one row per file. */
+  parts?: CustomerPart[];
   qty: number;
   currency: string;
   /** Label, detail, amount */
@@ -28,24 +30,51 @@ export interface CustomerQuote {
   notes: string;
 }
 
-export function buildCustomerQuote(quote: Quote, options: QuoteOptions, settings: ShopSettings, modelName: string, now = new Date()): CustomerQuote {
-  const qty = Math.max(1, Math.floor(options.quantity));
-  const isResin = quote.material.process === 'resin';
-  const quality = QUALITY_PRESETS.find((q) => q.id === options.qualityId);
-  const post = settings.postProcessing.find((p) => p.id === options.postProcessId);
+/** One file in the order and the options it was priced with. */
+export interface OrderItem {
+  name: string;
+  options: QuoteOptions;
+}
+
+export interface CustomerPart {
+  name: string;
+  detail: string;
+  qty: number;
+  /** This file's share of the total; null when the shop shows the total only. */
+  price: number | null;
+}
+
+export function buildCustomerQuote(quote: Quote, items: OrderItem[], settings: ShopSettings, now = new Date()): CustomerQuote {
+  const multi = items.length > 1;
+  const options = items[0].options;
+  const qty = quote.qty;
   const urgency = settings.urgency.find((u) => u.id === options.urgencyId);
   const money = (n: number) => fmtMoney(n, settings.currencySymbol);
-  const hasFinish = !!post && post.minutesPerPart > 0;
+  const describe = (i: number) => {
+    const part = quote.parts[i];
+    const o = items[i].options;
+    const quality = QUALITY_PRESETS.find((q) => q.id === o.qualityId);
+    const post = settings.postProcessing.find((p) => p.id === o.postProcessId);
+    return { part, quality, post: post && post.minutesPerPart > 0 ? post : null, resin: part.material.process === 'resin' };
+  };
 
-  const specs: [string, string][] = [
-    ['Material', quote.material.name],
-    ['Quality', `${quality?.name ?? 'Custom'} · ${quote.layerHeight} mm layers`],
-  ];
-  if (!isResin) specs.push(['Infill', `${options.infillPercent}%`]);
-  specs.push(['Size', `${fmtNum(quote.size.x, 1)} × ${fmtNum(quote.size.y, 1)} × ${fmtNum(quote.size.z, 1)} mm`]);
-  specs.push(['Weight', `${fmtNum(quote.gramsPerPart, quote.gramsPerPart < 10 ? 1 : 0)} g${qty > 1 ? ' each' : ''}`]);
-  specs.push(['Print time', fmtHours(quote.printHours)]);
-  if (hasFinish) specs.push(['Finish', post.name]);
+  const specs: [string, string][] = [];
+  let printingDetail: string;
+  if (!multi) {
+    const { part, quality, post, resin } = describe(0);
+    specs.push(['Material', part.material.name], ['Quality', `${quality?.name ?? 'Custom'} · ${part.layerHeight} mm layers`]);
+    if (!resin) specs.push(['Infill', `${options.infillPercent}%`]);
+    specs.push(['Size', `${fmtNum(part.size.x, 1)} × ${fmtNum(part.size.y, 1)} × ${fmtNum(part.size.z, 1)} mm`]);
+    specs.push(['Weight', `${fmtNum(part.gramsPerPart, part.gramsPerPart < 10 ? 1 : 0)} g${qty > 1 ? ' each' : ''}`]);
+    specs.push(['Print time', fmtHours(quote.printHours)]);
+    if (post) specs.push(['Finish', post.name]);
+    printingDetail = [part.material.name, `${(quality?.name ?? 'custom').toLowerCase()} quality`, post ? post.name.toLowerCase() : ''].filter(Boolean).join(', ');
+  } else {
+    const materials = [...new Set(quote.parts.map((p) => p.material.name))];
+    specs.push(['Files', String(items.length)], ['Parts', String(qty)], ['Material', materials.length > 2 ? `${materials.length} materials` : materials.join(', ')]);
+    specs.push(['Weight', `${fmtNum(quote.totalGrams, 0)} g in total`], ['Print time', fmtHours(quote.printHours)]);
+    printingDetail = `${items.length} files`;
+  }
   if (urgency && urgency.multiplier !== 1) specs.push(['Turnaround', urgency.name]);
 
   const printing = quote.productionCost + quote.profit;
@@ -53,23 +82,36 @@ export function buildCustomerQuote(quote: Quote, options: QuoteOptions, settings
   if (settings.customerBreakdown === 'total') {
     lines = [];
   } else if (settings.customerBreakdown === 'full') {
-    lines = [...itemisedLines(quote, options, settings, qty), ...adjustmentLines(quote, options, settings)];
+    lines = [...itemisedLines(quote, items, settings), ...adjustmentLines(quote, options, settings)];
   } else {
     lines = [
-      [
-        `3D printing${qty > 1 ? ` · ${qty} parts` : ''}`,
-        [quote.material.name, `${(quality?.name ?? 'custom').toLowerCase()} quality`, hasFinish ? post.name.toLowerCase() : '', qty > 1 ? `${money(printing / qty)} each` : '']
-          .filter(Boolean)
-          .join(', '),
-        printing,
-      ],
+      [`3D printing${qty > 1 ? ` · ${qty} parts` : ''}`, [printingDetail, qty > 1 && !multi ? `${money(printing / qty)} each` : ''].filter(Boolean).join(', '), printing],
       ...adjustmentLines(quote, options, settings),
     ];
   }
-
   lines = roundLines(lines, quote.total);
+
+  let parts: CustomerPart[] | undefined;
+  if (multi) {
+    const prices = splitCents(quote.parts.map((p) => p.price), quote.total);
+    parts = items.map((item, i) => {
+      const { part, quality, post, resin } = describe(i);
+      const detail = [
+        part.material.name,
+        `${(quality?.name ?? 'custom').toLowerCase()} quality`,
+        resin ? '' : `${item.options.infillPercent}% infill`,
+        post ? post.name.toLowerCase() : '',
+        `${fmtNum(part.gramsPerPart, part.gramsPerPart < 10 ? 1 : 0)} g${part.qty > 1 ? ' each' : ''}`,
+      ]
+        .filter(Boolean)
+        .join(' · ');
+      return { name: item.name, detail, qty: part.qty, price: settings.customerBreakdown === 'total' ? null : prices[i] };
+    });
+  }
+
   const date = isoDate(now);
-  const no = `Q-${date.slice(2).replaceAll('-', '')}-${hash([modelName, JSON.stringify(options), quote.total.toFixed(2)].join('|')).slice(0, 4).toUpperCase()}`;
+  const fingerprint = items.map((i) => `${i.name}:${JSON.stringify(i.options)}`).join('|');
+  const no = `Q-${date.slice(2).replaceAll('-', '')}-${hash([fingerprint, quote.total.toFixed(2)].join('|')).slice(0, 4).toUpperCase()}`;
 
   return {
     v: 1,
@@ -77,14 +119,15 @@ export function buildCustomerQuote(quote: Quote, options: QuoteOptions, settings
     date,
     validDays: Math.max(0, Math.round(settings.quoteValidDays)),
     shop: { name: settings.shopName.trim(), contact: settings.shopContact.trim(), color: settings.brandColor },
-    model: modelName,
+    model: multi ? `${items.length} files` : items[0].name,
     specs,
+    ...(parts ? { parts } : {}),
     qty,
     currency: settings.currencySymbol,
     lines,
     total: quote.total,
     perUnit: quote.perUnit,
-    exact: quote.source === 'slicer' || isResin,
+    exact: quote.parts.every((p) => p.source === 'slicer' || p.material.process === 'resin'),
     notes: settings.quoteNotes.trim(),
   };
 }
@@ -93,38 +136,32 @@ export function buildCustomerQuote(quote: Quote, options: QuoteOptions, settings
  * The shop's cost lines in customer words, each with its share of the profit folded in,
  * so they add up to the printing price without showing costs or margin.
  */
-function itemisedLines(quote: Quote, options: QuoteOptions, settings: ShopSettings, qty: number): [string, string, number][] {
+function itemisedLines(quote: Quote, items: OrderItem[], settings: ShopSettings): [string, string, number][] {
   const markup = 1 + settings.profitMarginPercent / 100;
-  const post = settings.postProcessing.find((p) => p.id === options.postProcessId);
+  const qty = quote.qty;
+  const posts = [...new Set(items.map((i) => settings.postProcessing.find((p) => p.id === i.options.postProcessId)?.name).filter(Boolean))];
   const label: Record<string, [string, string]> = {
-    material: [`Material · ${quote.material.name}`, `${fmtNum(quote.totalGrams, quote.totalGrams < 10 ? 1 : 0)} g${qty > 1 ? ` for ${qty} parts` : ''}`],
     machine: ['Printing', `${fmtHours(quote.printHours)} of printer time`],
     electricity: ['Electricity', `${fmtNum(quote.energyKwh, 2)} kWh`],
     labour: ['Setup & handling', `${fmtNum(quote.labourHours * 60, 0)} min of hands-on work`],
-    consumables: ['Finishing supplies', post?.name ?? ''],
+    consumables: ['Finishing supplies', posts.length === 1 ? posts[0]! : ''],
     failure: ['Reprint allowance', 'Covers prints that fail'],
   };
   return quote.lines.map((l) => {
+    if (l.key.startsWith('material-')) {
+      const id = l.key.slice('material-'.length);
+      const grams = quote.parts.reduce((a, p) => a + (p.material.id === id ? p.totalGrams : 0), 0);
+      return [`Material · ${l.label}`, `${fmtNum(grams, grams < 10 ? 1 : 0)} g${qty > 1 ? ` for ${qty} parts` : ''}`, l.amount * markup];
+    }
     const [name, detail] = label[l.key] ?? [l.label, ''];
     return [name, detail, l.amount * markup];
   });
 }
 
-/**
- * Round every line to whole cents so the printed lines add up exactly to the printed total.
- * Any leftover cent goes on the biggest line.
- */
+/** Whole cents per line, adding up exactly to the printed total. */
 function roundLines(lines: [string, string, number][], total: number): [string, string, number][] {
-  if (!lines.length) return lines;
-  const cents = (n: number) => Math.round(n * 100);
-  const out = lines.map(([l, d, a]): [string, string, number] => [l, d, cents(a) / 100]);
-  const diff = cents(total) - out.reduce((sum, [, , a]) => sum + cents(a), 0);
-  if (diff !== 0) {
-    let big = 0;
-    out.forEach(([, , a], i) => Math.abs(a) > Math.abs(out[big][2]) && (big = i));
-    out[big][2] = (cents(out[big][2]) + diff) / 100;
-  }
-  return out;
+  const amounts = splitCents(lines.map(([, , a]) => a), total);
+  return lines.map(([l, d], i) => [l, d, amounts[i]]);
 }
 
 /** Surcharge, discount, minimum order and tax: shown in both the short and full breakdowns. */
@@ -159,9 +196,10 @@ export function customerQuoteText(cq: CustomerQuote, link?: string): string {
     `Quote ${cq.no}${cq.shop.name ? ` · ${cq.shop.name}` : ''}`,
     `Model: ${cq.model}`,
     ...cq.specs.map(([k, v]) => `${k}: ${v}`),
+    ...(cq.parts?.length ? ['', ...cq.parts.map((p) => `${p.qty} × ${p.name}${p.price !== null ? `: ${money(p.price)}` : ''}`)] : []),
     '',
     ...cq.lines.map(([label, , amount]) => `${label}: ${amount < 0 ? '−' : ''}${money(Math.abs(amount))}`),
-    `Total: ${money(cq.total)}${cq.qty > 1 ? ` (${money(cq.perUnit)} each)` : ''}`,
+    `Total: ${money(cq.total)}${cq.qty > 1 && !cq.parts ? ` (${money(cq.perUnit)} each)` : ''}`,
     until ? `Valid until ${fmtDate(until)}` : '',
     link ? `\n${link}` : '',
   ]
@@ -221,6 +259,14 @@ function sanitize(x: unknown): CustomerQuote {
     shop: { name: str(shop.name, 80), contact: str(shop.contact, 160), color: isHexColor(shop.color) ? shop.color : '#4f46e5' },
     model: str(o.model, 200),
     specs: pairs(o.specs, 2).map(([k, v]) => [str(k, 40), str(v, 120)]),
+    ...(Array.isArray(o.parts)
+      ? {
+          parts: o.parts
+            .filter((p): p is Record<string, unknown> => !!p && typeof p === 'object')
+            .slice(0, 100)
+            .map((p) => ({ name: str(p.name, 200), detail: str(p.detail, 200), qty: Math.max(1, Math.round(num(p.qty))), price: p.price === null ? null : num(p.price) })),
+        }
+      : {}),
     qty: Math.max(1, Math.round(num(o.qty))),
     currency: str(o.currency, 4),
     lines: pairs(o.lines, 3).map(([l, d, a]) => [str(l, 80), str(d, 160), num(a)]),

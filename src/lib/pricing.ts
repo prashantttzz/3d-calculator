@@ -59,10 +59,12 @@ export interface CostLine {
   amount: number;
 }
 
-export interface Quote {
+/** One file in an order, priced on its own. */
+export interface PartQuote {
   material: Material;
   /** 'slicer' = weight & time from PrusaSlicer; 'estimate' = from the model's shape */
   source: 'slicer' | 'estimate';
+  qty: number;
   size: Vec3;
   modelVolumeCm3: number;
   gramsPerPart: number;
@@ -71,9 +73,31 @@ export interface Quote {
   layerHeight: number;
   layerCount: number;
   printHoursPerPart: number;
+  /** Printer time for all copies of this part, including its share of heat-up (FDM) or shared plates (resin). */
   printHours: number;
   partsPerPlate: number;
   plates: number;
+  energyKwh: number;
+  /** Handling and finishing for this part (setup is per order). */
+  labourHours: number;
+  /** This part's own costs (no setup, no profit). */
+  lines: CostLine[];
+  productionCost: number;
+  /** This part's share of the order total: setup, profit, turnaround, discount, minimum and tax spread in. */
+  price: number;
+  perUnit: number;
+  warnings: string[];
+}
+
+/** A whole order: one or more files. */
+export interface Quote {
+  parts: PartQuote[];
+  /** Pieces across all parts. */
+  qty: number;
+  /** 'slicer' only when every filament part was sliced. */
+  source: 'slicer' | 'estimate';
+  totalGrams: number;
+  printHours: number;
   energyKwh: number;
   labourHours: number;
   lines: CostLine[];
@@ -86,8 +110,17 @@ export interface Quote {
   subtotal: number;
   tax: number;
   total: number;
+  /** Total ÷ pieces. */
   perUnit: number;
   warnings: string[];
+}
+
+export interface PartInput {
+  geo: ModelGeometry;
+  options: QuoteOptions;
+  sliced?: SliceResult | null;
+  /** File name, used to label warnings when there are several parts. */
+  name?: string;
 }
 
 const FILAMENT_AREA_MM2 = Math.PI * (1.75 / 2) ** 2;
@@ -135,12 +168,46 @@ export function findMaterial(settings: ShopSettings, id: string): Material | und
   return settings.materials.find((m) => m.id === id) ?? settings.materials[0];
 }
 
+/** One file, priced as a whole order. */
 export function calculateQuote(geo: ModelGeometry, opts: QuoteOptions, settings: ShopSettings, sliced: SliceResult | null = null): Quote {
+  return calculateOrder([{ geo, options: opts, sliced }], settings, opts.urgencyId);
+}
+
+/** Shape, weight and printing time of one part, before costs. */
+interface PartBase {
+  material: Material;
+  isResin: boolean;
+  qty: number;
+  size: Vec3;
+  volume: number;
+  layerHeight: number;
+  layerCount: number;
+  gramsPerPart: number;
+  filamentMetresPerPart: number | null;
+  source: PartQuote['source'];
+  /** mm² of plate one copy needs, margin included */
+  footprint: number;
+  partsPerPlate: number;
+  plates: number;
+  /** FDM: pure printing time of one copy. Resin: plate time ÷ parts per plate. */
+  printHoursPerPart: number;
+  postMinutes: number;
+  postCost: number;
+  warnings: string[];
+}
+
+function plateArea(settings: ShopSettings, isResin: boolean): number {
+  const bed = isResin ? settings.resin.buildVolume : settings.fdm.buildVolume;
+  return bed.x * bed.y * (isResin ? settings.resin.plateUsage : 0.7);
+}
+
+function partBase(input: PartInput, settings: ShopSettings): PartBase {
+  const { geo, options: opts } = input;
+  const sliced = input.sliced ?? null;
   const material = findMaterial(settings, opts.materialId);
   if (!material) throw new Error('No materials are set up. Add one in Settings.');
   const quality = QUALITY_PRESETS.find((q) => q.id === opts.qualityId) ?? QUALITY_PRESETS[1];
   const post = settings.postProcessing.find((p) => p.id === opts.postProcessId) ?? settings.postProcessing[0];
-  const urgency = settings.urgency.find((u) => u.id === opts.urgencyId) ?? settings.urgency[0];
   const qty = Math.max(1, Math.floor(opts.quantity || 1));
   const warnings: string[] = [];
 
@@ -153,17 +220,16 @@ export function calculateQuote(geo: ModelGeometry, opts: QuoteOptions, settings:
   const proc = isResin ? settings.resin : settings.fdm;
   const layerHeight = isResin ? quality.resinLayerHeight : quality.fdmLayerHeight;
 
-  // How many parts share one build plate (with a margin around each part).
-  const plateArea = proc.buildVolume.x * proc.buildVolume.y * (isResin ? settings.resin.plateUsage : 0.7);
-  const partsPerPlate = Math.max(1, Math.min(qty, Math.floor(plateArea / Math.max((size.x + 5) * (size.y + 5), 1))));
+  // How many copies share one build plate (with a margin around each part).
+  const footprint = Math.max((size.x + 5) * (size.y + 5), 1);
+  const partsPerPlate = Math.max(1, Math.min(qty, Math.floor(plateArea(settings, isResin) / footprint)));
   const plates = Math.ceil(qty / partsPerPlate);
 
   let gramsPerPart: number;
   let printHoursPerPart: number;
-  let resinPlateHours = 0;
   let filamentMetresPerPart: number | null = null;
   let layerCount = Math.max(1, Math.ceil(size.z / layerHeight));
-  let source: Quote['source'] = 'estimate';
+  let source: PartQuote['source'] = 'estimate';
   const waste = 1 + settings.wastePercent / 100;
 
   if (isResin) {
@@ -174,8 +240,7 @@ export function calculateQuote(geo: ModelGeometry, opts: QuoteOptions, settings:
     }
     gramsPerPart = ((volume + support) / 1000) * material.density * waste;
     // Resin time depends on the number of layers, not on how much is printed.
-    resinPlateHours = (layerCount * settings.resin.secondsPerLayer) / 3600;
-    printHoursPerPart = resinPlateHours / partsPerPlate;
+    printHoursPerPart = (layerCount * settings.resin.secondsPerLayer) / 3600 / partsPerPlate;
   } else if (sliced) {
     source = 'slicer';
     gramsPerPart = sliced.grams * waste;
@@ -196,49 +261,6 @@ export function calculateQuote(geo: ModelGeometry, opts: QuoteOptions, settings:
     printHoursPerPart = (extruded / flow / 3600) * fdm.travelOverhead;
   }
 
-  const totalGrams = gramsPerPart * qty;
-  const printHours = isResin ? resinPlateHours * plates : printHoursPerPart * qty + (settings.fdm.heatupMinutes / 60) * plates;
-
-  // --- Costs -----------------------------------------------------------------------------
-  const materialCost = totalGrams * material.pricePerGram;
-  const energyKwh = (proc.printerWatts * material.powerFactor * printHours) / 1000;
-  const electricityCost = energyKwh * settings.electricityPricePerKwh;
-  const machineCost = printHours * proc.machineCostPerHour;
-  const perPartMinutes = proc.handlingMinutesPerPart + post.minutesPerPart;
-  const labourMinutes = settings.setupMinutesPerJob + perPartMinutes * qty;
-  const labourHours = labourMinutes / 60;
-  const labourCost = labourHours * settings.labourRatePerHour;
-  const consumables = post.materialCostPerPart * qty;
-  const failureBuffer = (materialCost + electricityCost + machineCost) * (settings.failureRiskPercent / 100);
-  const n = (v: number, d: number) => fmtNum(v, d);
-
-  const lines: CostLine[] = [
-    { key: 'material', label: `${material.name}`, detail: `${n(totalGrams, 1)} g at ${fmtRate(material.pricePerGram)}/g`, amount: materialCost },
-    { key: 'machine', label: 'Printer time', detail: `${fmtHours(printHours)} at ${n(proc.machineCostPerHour, 2)}/h`, amount: machineCost },
-    { key: 'electricity', label: 'Electricity', detail: `${n(energyKwh, 2)} kWh at ${n(settings.electricityPricePerKwh, 2)}/kWh`, amount: electricityCost },
-    {
-      key: 'labour',
-      label: 'Labour',
-      detail: `${n(labourMinutes, 0)} min at ${n(settings.labourRatePerHour, 0)}/h`,
-      amount: labourCost,
-    },
-  ];
-  if (consumables > 0) lines.push({ key: 'consumables', label: 'Finishing supplies', detail: `${post.name}, ${qty} × ${n(post.materialCostPerPart, 2)}`, amount: consumables });
-  if (failureBuffer > 0) lines.push({ key: 'failure', label: 'Failed-print buffer', detail: `${settings.failureRiskPercent}% of material, printer & power`, amount: failureBuffer });
-
-  const productionCost = lines.reduce((sum, l) => sum + l.amount, 0);
-  const profit = productionCost * (settings.profitMarginPercent / 100);
-  const beforeAdjust = productionCost + profit;
-  const urgencySurcharge = beforeAdjust * (urgency.multiplier - 1);
-  const tier = [...settings.quantityDiscounts].sort((a, b) => b.minQty - a.minQty).find((t) => qty >= t.minQty);
-  const discountPercent = tier?.percent ?? 0;
-  const discount = (beforeAdjust + urgencySurcharge) * (discountPercent / 100);
-  let subtotal = beforeAdjust + urgencySurcharge - discount;
-  const minimumOrderTopUp = Math.max(0, settings.minimumOrder - subtotal);
-  subtotal += minimumOrderTopUp;
-  const tax = subtotal * (settings.taxPercent / 100);
-  const total = subtotal + tax;
-
   // --- Warnings --------------------------------------------------------------------------
   const fit = fitsBuildVolume(size, proc.buildVolume);
   if (fit === 'no') {
@@ -254,20 +276,170 @@ export function calculateQuote(geo: ModelGeometry, opts: QuoteOptions, settings:
 
   return {
     material,
-    source,
+    isResin,
+    qty,
     size,
-    modelVolumeCm3: volume / 1000,
-    gramsPerPart,
-    totalGrams,
-    filamentMetresPerPart,
+    volume,
     layerHeight,
     layerCount,
-    printHoursPerPart,
-    printHours,
+    gramsPerPart,
+    filamentMetresPerPart,
+    source,
+    footprint,
     partsPerPlate,
     plates,
+    printHoursPerPart,
+    postMinutes: post.minutesPerPart,
+    postCost: post.materialCostPerPart,
+    warnings,
+  };
+}
+
+/**
+ * Prices an order of one or more files.
+ * Parts in the same material share build plates, so heat-up (FDM) and plate time (resin)
+ * are counted per plate, not per file. Setup and the minimum order count once per order,
+ * and the quantity discount uses the total number of pieces.
+ */
+export function calculateOrder(inputs: PartInput[], settings: ShopSettings, urgencyId: string): Quote {
+  if (!inputs.length) throw new Error('Add a model to get a price.');
+  const bases = inputs.map((i) => partBase(i, settings));
+  const hours = bases.map(() => 0);
+
+  // --- Printer time, per material (parts in one material can share a plate) -------------
+  const groups = new Map<string, number[]>();
+  bases.forEach((b, i) => groups.set(b.material.id, [...(groups.get(b.material.id) ?? []), i]));
+  for (const idx of groups.values()) {
+    const isResin = bases[idx[0]].isResin;
+    const area = idx.reduce((sum, i) => sum + bases[i].footprint * bases[i].qty, 0);
+    const plates = Math.max(...idx.map((i) => bases[i].plates), Math.ceil(area / plateArea(settings, isResin)));
+    if (isResin) {
+      // Every resin plate takes as long as its tallest part; share that time by plate area used.
+      const tallest = Math.max(...idx.map((i) => bases[i].layerCount));
+      const groupHours = (plates * tallest * settings.resin.secondsPerLayer) / 3600;
+      for (const i of idx) hours[i] = groupHours * ((bases[i].footprint * bases[i].qty) / area);
+    } else {
+      const printing = idx.map((i) => bases[i].printHoursPerPart * bases[i].qty);
+      const total = printing.reduce((a, b) => a + b, 0);
+      const heat = (plates * settings.fdm.heatupMinutes) / 60;
+      idx.forEach((i, k) => (hours[i] = printing[k] + heat * (total > 0 ? printing[k] / total : 1 / idx.length)));
+    }
+  }
+
+  // --- Costs per part ----------------------------------------------------------------------
+  const n = (v: number, d: number) => fmtNum(v, d);
+  const parts = bases.map((b, i) => {
+    const proc = b.isResin ? settings.resin : settings.fdm;
+    const totalGrams = b.gramsPerPart * b.qty;
+    const printHours = hours[i];
+    const materialCost = totalGrams * b.material.pricePerGram;
+    const energyKwh = (proc.printerWatts * b.material.powerFactor * printHours) / 1000;
+    const electricityCost = energyKwh * settings.electricityPricePerKwh;
+    const machineCost = printHours * proc.machineCostPerHour;
+    const labourMinutes = (proc.handlingMinutesPerPart + b.postMinutes) * b.qty;
+    const consumables = b.postCost * b.qty;
+    const failureBuffer = (materialCost + electricityCost + machineCost) * (settings.failureRiskPercent / 100);
+    const lines: CostLine[] = [
+      { key: `material-${b.material.id}`, label: b.material.name, detail: `${n(totalGrams, 1)} g at ${fmtRate(b.material.pricePerGram)}/g`, amount: materialCost },
+      { key: 'machine', label: 'Printer time', detail: `${fmtHours(printHours)} at ${n(proc.machineCostPerHour, 2)}/h`, amount: machineCost },
+      { key: 'electricity', label: 'Electricity', detail: `${n(energyKwh, 2)} kWh`, amount: electricityCost },
+      { key: 'labour', label: 'Handling', detail: `${n(labourMinutes, 0)} min`, amount: (labourMinutes / 60) * settings.labourRatePerHour },
+      { key: 'consumables', label: 'Finishing supplies', detail: `${b.qty} × ${n(b.postCost, 2)}`, amount: consumables },
+      { key: 'failure', label: 'Failed-print buffer', detail: `${settings.failureRiskPercent}%`, amount: failureBuffer },
+    ];
+    const warnings = inputs.length > 1 && inputs[i].name ? b.warnings.map((w) => `${inputs[i].name}: ${w}`) : b.warnings;
+    return {
+      material: b.material,
+      source: b.source,
+      qty: b.qty,
+      size: b.size,
+      modelVolumeCm3: b.volume / 1000,
+      gramsPerPart: b.gramsPerPart,
+      totalGrams,
+      filamentMetresPerPart: b.filamentMetresPerPart,
+      layerHeight: b.layerHeight,
+      layerCount: b.layerCount,
+      printHoursPerPart: b.printHoursPerPart,
+      printHours,
+      partsPerPlate: b.partsPerPlate,
+      plates: b.plates,
+      energyKwh,
+      labourHours: labourMinutes / 60,
+      lines,
+      productionCost: lines.reduce((sum, l) => sum + l.amount, 0),
+      price: 0,
+      perUnit: 0,
+      warnings,
+    } satisfies PartQuote;
+  });
+
+  // --- The order ---------------------------------------------------------------------------
+  const sum = (f: (p: PartQuote) => number) => parts.reduce((a, p) => a + f(p), 0);
+  const lineSum = (key: string) => sum((p) => p.lines.find((l) => l.key === key)?.amount ?? 0);
+  const qty = sum((p) => p.qty);
+  const totalGrams = sum((p) => p.totalGrams);
+  const printHours = sum((p) => p.printHours);
+  const energyKwh = sum((p) => p.energyKwh);
+  const labourMinutes = settings.setupMinutesPerJob + sum((p) => p.labourHours * 60);
+  const setupCost = (settings.setupMinutesPerJob / 60) * settings.labourRatePerHour;
+  const rates = new Set(parts.map((p) => (p.material.process === 'resin' ? settings.resin : settings.fdm).machineCostPerHour));
+
+  const lines: CostLine[] = [];
+  for (const m of new Set(parts.map((p) => p.material))) {
+    const grams = sum((p) => (p.material === m ? p.totalGrams : 0));
+    lines.push({ key: `material-${m.id}`, label: m.name, detail: `${n(grams, 1)} g at ${fmtRate(m.pricePerGram)}/g`, amount: grams * m.pricePerGram });
+  }
+  lines.push(
+    { key: 'machine', label: 'Printer time', detail: `${fmtHours(printHours)}${rates.size === 1 ? ` at ${n([...rates][0], 2)}/h` : ''}`, amount: lineSum('machine') },
+    { key: 'electricity', label: 'Electricity', detail: `${n(energyKwh, 2)} kWh at ${n(settings.electricityPricePerKwh, 2)}/kWh`, amount: lineSum('electricity') },
+    { key: 'labour', label: 'Labour', detail: `${n(labourMinutes, 0)} min at ${n(settings.labourRatePerHour, 0)}/h`, amount: lineSum('labour') + setupCost },
+  );
+  const consumables = lineSum('consumables');
+  if (consumables > 0) {
+    const finished = parts.filter((p) => (p.lines.find((l) => l.key === 'consumables')?.amount ?? 0) > 0);
+    const only = inputs.length === 1 ? settings.postProcessing.find((pp) => pp.id === inputs[0].options.postProcessId) : null;
+    lines.push({
+      key: 'consumables',
+      label: 'Finishing supplies',
+      detail: only ? `${only.name}, ${qty} × ${n(only.materialCostPerPart, 2)}` : `${finished.reduce((a, p) => a + p.qty, 0)} parts`,
+      amount: consumables,
+    });
+  }
+  const failureBuffer = lineSum('failure');
+  if (failureBuffer > 0) lines.push({ key: 'failure', label: 'Failed-print buffer', detail: `${settings.failureRiskPercent}% of material, printer & power`, amount: failureBuffer });
+  // Parts carry their own empty lines too: keep them tidy.
+  for (const p of parts) p.lines = p.lines.filter((l) => l.amount > 0 || l.key.startsWith('material') || l.key === 'machine');
+
+  const productionCost = lines.reduce((a, l) => a + l.amount, 0);
+  const urgency = settings.urgency.find((u) => u.id === urgencyId) ?? settings.urgency[0];
+  const profit = productionCost * (settings.profitMarginPercent / 100);
+  const beforeAdjust = productionCost + profit;
+  const urgencySurcharge = beforeAdjust * ((urgency?.multiplier ?? 1) - 1);
+  const tier = [...settings.quantityDiscounts].sort((a, b) => b.minQty - a.minQty).find((t) => qty >= t.minQty);
+  const discountPercent = tier?.percent ?? 0;
+  const discount = (beforeAdjust + urgencySurcharge) * (discountPercent / 100);
+  let subtotal = beforeAdjust + urgencySurcharge - discount;
+  const minimumOrderTopUp = Math.max(0, settings.minimumOrder - subtotal);
+  subtotal += minimumOrderTopUp;
+  const tax = subtotal * (settings.taxPercent / 100);
+  const total = subtotal + tax;
+
+  // Each part's share of the total: its own costs plus a share of setup, then everything else in proportion.
+  const partCosts = sum((p) => p.productionCost);
+  for (const p of parts) {
+    const share = partCosts > 0 ? p.productionCost / partCosts : 1 / parts.length;
+    p.price = productionCost > 0 ? total * ((p.productionCost + setupCost * share) / productionCost) : total * share;
+    p.perUnit = p.price / p.qty;
+  }
+
+  return {
+    parts,
+    qty,
+    source: parts.every((p) => p.source === 'slicer') ? 'slicer' : 'estimate',
+    totalGrams,
+    printHours,
     energyKwh,
-    labourHours,
+    labourHours: labourMinutes / 60,
     lines,
     productionCost,
     profit,
@@ -279,8 +451,25 @@ export function calculateQuote(geo: ModelGeometry, opts: QuoteOptions, settings:
     tax,
     total,
     perUnit: total / qty,
-    warnings,
+    warnings: parts.flatMap((p) => p.warnings),
   };
+}
+
+/**
+ * Rounds amounts to whole cents so they add up exactly to the rounded total.
+ * Any leftover cent goes on the biggest amount.
+ */
+export function splitCents(amounts: number[], total: number): number[] {
+  if (!amounts.length) return [];
+  const cents = (n: number) => Math.round(n * 100);
+  const out = amounts.map((a) => cents(a));
+  const diff = cents(total) - out.reduce((a, b) => a + b, 0);
+  if (diff !== 0) {
+    let big = 0;
+    out.forEach((c, i) => Math.abs(c) > Math.abs(out[big]) && (big = i));
+    out[big] += diff;
+  }
+  return out.map((c) => c / 100);
 }
 
 /** 'yes' as uploaded, 'rotated' only if axes are swapped, 'no' otherwise. */

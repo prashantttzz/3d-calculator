@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type RefObject } from 'react';
 import { adjustmentLines, customerQuoteText, encodeCustomerQuote, shareUrl, type CustomerQuote } from '../lib/customerQuote';
 import type { UpAxis } from '../lib/loadModel';
-import { fmtHours, fmtMoney, fmtNum, type FileUnits, type Quote, type QuoteOptions } from '../lib/pricing';
+import { fmtHours, fmtMoney, fmtNum, type FileUnits, type PartQuote, type Quote, type QuoteOptions } from '../lib/pricing';
+import { UPLOAD_EXTENSIONS } from '../lib/loadModel';
 import { QUALITY_PRESETS, type Material, type ShopSettings } from '../lib/settings';
 import { NumberField, Segmented, SelectField, Stepper, Switch } from './fields';
 
@@ -10,12 +11,45 @@ export type WorkStep = 'connect' | 'upload' | 'read' | 'slice';
 export type PriceStatus =
   | { kind: 'exact' }
   /** pct is 0–1; stage and queued come from the slicer while slicing */
-  | { kind: 'working'; step: WorkStep; pct?: number; stage?: string; queued?: number }
+  | { kind: 'working'; step: WorkStep; pct?: number; stage?: string; queued?: number; files?: { done: number; total: number } }
   | { kind: 'estimate'; reason: string }
   | { kind: 'resin' };
 
+/** One row in the list of files. */
+export interface PartRow {
+  id: number;
+  name: string;
+  qty: number;
+  color: string;
+  material: string;
+  grams: number | null;
+  /** This file's share of the order total. */
+  price: number | null;
+  status: PriceStatus;
+  failed: string | null;
+}
+
+interface FilesProps {
+  rows: PartRow[];
+  selectedId: number;
+  onSelect: (id: number) => void;
+  onRemove: (id: number) => void;
+  /** Same material, quality, strength and finish for every file. */
+  linked: boolean;
+  onLinked: (on: boolean) => void;
+  notice: string | null;
+}
+
 interface Props {
+  /** The whole order. */
   quote: Quote | null;
+  /** The selected file. */
+  part: PartQuote | null;
+  /** Set when the order has several files. */
+  files: FilesProps | null;
+  onAddFiles: (files: File[]) => void;
+  /** Files that could not be added. */
+  addNotice: string | null;
   cq: CustomerQuote | null;
   quoteError: string | null;
   status: PriceStatus;
@@ -39,7 +73,7 @@ const STRENGTH = [
 ];
 
 export function QuotePanel(props: Props) {
-  const { quote, cq, quoteError, status, problem, options, onChange, up, onUp, settings, ownerView, onOwnerView, onPrint } = props;
+  const { quote, part, files, onAddFiles, addNotice, cq, quoteError, status, problem, options, onChange, up, onUp, settings, ownerView, onOwnerView, onPrint } = props;
   const [note, setNote] = useState('');
   const noteTimer = useRef(0);
   const priceRef = useRef<HTMLDivElement>(null);
@@ -47,6 +81,8 @@ export function QuotePanel(props: Props) {
   const sym = settings.currencySymbol;
   const money = (n: number) => fmtMoney(n, sym);
   const qty = Math.max(1, Math.floor(options.quantity));
+  const pieces = quote?.qty ?? qty;
+  const selectedRow = files?.rows.find((r) => r.id === files.selectedId);
   const material = settings.materials.find((m) => m.id === options.materialId) ?? settings.materials[0];
   const isResin = material?.process === 'resin';
   const post = settings.postProcessing.find((p) => p.id === options.postProcessId);
@@ -113,20 +149,38 @@ export function QuotePanel(props: Props) {
               {money(shownTotal)}
             </p>
             <p className="price__sub">
-              {qty > 1 ? `${money(quote.perUnit)} each · ${qty} parts` : '1 part'}
+              {files ? `${files.rows.length} files · ${pieces} parts` : pieces > 1 ? `${money(quote.perUnit)} each · ${pieces} parts` : '1 part'}
               {quote.tax > 0 ? ` · incl. ${settings.taxPercent}% tax` : ''}
             </p>
             <ul className="price__facts" aria-label="Print details">
-              <li>
-                <strong>{fmtNum(quote.gramsPerPart, quote.gramsPerPart < 10 ? 1 : 0)} g</strong>
-                {qty > 1 ? ' each' : ''}
-              </li>
-              <li>
-                <strong>{fmtHours(quote.printHours)}</strong> print
-              </li>
-              <li>
-                <strong>{quote.layerCount.toLocaleString()}</strong> layers
-              </li>
+              {files ? (
+                <>
+                  <li>
+                    <strong>{fmtNum(quote.totalGrams, quote.totalGrams < 10 ? 1 : 0)} g</strong> total
+                  </li>
+                  <li>
+                    <strong>{fmtHours(quote.printHours)}</strong> print
+                  </li>
+                  <li>
+                    <strong>{files.rows.length}</strong> files
+                  </li>
+                </>
+              ) : (
+                part && (
+                  <>
+                    <li>
+                      <strong>{fmtNum(part.gramsPerPart, part.gramsPerPart < 10 ? 1 : 0)} g</strong>
+                      {qty > 1 ? ' each' : ''}
+                    </li>
+                    <li>
+                      <strong>{fmtHours(quote.printHours)}</strong> print
+                    </li>
+                    <li>
+                      <strong>{part.layerCount.toLocaleString()}</strong> layers
+                    </li>
+                  </>
+                )
+              )}
             </ul>
           </>
         ) : quoteError ? (
@@ -144,7 +198,7 @@ export function QuotePanel(props: Props) {
             </span>
           </div>
         )}
-        {status.kind === 'working' && <WorkProgress step={status.step} pct={status.pct} stage={status.stage} queued={status.queued ?? 0} />}
+        {status.kind === 'working' && <WorkProgress step={status.step} pct={status.pct} stage={status.stage} queued={status.queued ?? 0} files={status.files} />}
       </div>
 
       {problem && (
@@ -161,8 +215,25 @@ export function QuotePanel(props: Props) {
         </ul>
       )}
 
+      {addNotice && (
+        <p role="alert" className="callout callout--error">
+          {addNotice}
+        </p>
+      )}
+
+      {files && <FileList files={files} money={money} onAddFiles={onAddFiles} />}
+
       {/* Main options */}
-      <form className="opts" onSubmit={(e) => e.preventDefault()}>
+      <form className="opts" onSubmit={(e) => e.preventDefault()} aria-label={selectedRow ? `Options for ${selectedRow.name}` : 'Options'}>
+        {files && (
+          <div className="opts__scope">
+            <p className="opts__editing">
+              Options for <strong title={selectedRow?.name}>{selectedRow?.name}</strong>
+            </p>
+            <Switch label="Same material & quality for all files" checked={files.linked} onChange={files.onLinked} />
+            <p className="field__hint">{files.linked ? 'Material, quality, strength and finish apply to every file. Quantity and scale are per file.' : 'Each file has its own settings. Pick a file above to change it.'}</p>
+          </div>
+        )}
         <fieldset className="opt">
           <legend className="field__label">Material</legend>
           <MaterialGroup label={resin.length && filament.length ? 'Filament' : null} items={filament} selected={material?.id} onPick={(materialId) => onChange({ materialId })} />
@@ -328,7 +399,7 @@ export function QuotePanel(props: Props) {
             {money(shownTotal)}
           </span>
           <span className="pricebar__sub">
-            {status.kind === 'working' ? 'Calculating exact price…' : status.kind === 'estimate' ? 'Estimate' : qty > 1 ? `${qty} parts · ${money(quote?.perUnit ?? 0)} each` : 'Exact price'}
+            {status.kind === 'working' ? 'Calculating exact price…' : status.kind === 'estimate' ? 'Estimate' : files ? `${files.rows.length} files · ${pieces} parts` : qty > 1 ? `${qty} parts · ${money(quote?.perUnit ?? 0)} each` : 'Exact price'}
           </span>
         </button>
         <button type="button" className="btn btn--primary" tabIndex={quote && !priceVisible ? 0 : -1} onClick={shareLink} disabled={!cq}>
@@ -384,8 +455,9 @@ function friendlyStage(stage: string | undefined): string {
   return stage!;
 }
 
-function WorkProgress({ step, pct, stage, queued }: { step: WorkStep; pct?: number; stage?: string; queued: number }) {
-  const seconds = useStepClock(step);
+function WorkProgress({ step, pct, stage, queued, files }: { step: WorkStep; pct?: number; stage?: string; queued: number; files?: { done: number; total: number } }) {
+  const seconds = useStepClock(files ? 'files' : step);
+  if (files) return <FilesProgress pct={pct ?? 0} done={files.done} total={files.total} seconds={seconds} />;
   const at = step === 'connect' ? 0 : STEPS.findIndex((s) => s.id === step);
   const percent = pct !== undefined && queued === 0 ? pct * 100 : null;
 
@@ -438,6 +510,129 @@ function WorkProgress({ step, pct, stage, queued }: { step: WorkStep; pct?: numb
       </p>
       {hint && <p className="work__hint">{hint}</p>}
     </div>
+  );
+}
+
+function FilesProgress({ pct, done, total, seconds }: { pct: number; done: number; total: number; seconds: number }) {
+  const percent = pct * 100;
+  const text = `Pricing ${total} files · ${done} done`;
+  return (
+    <div className="work">
+      <div className="work__bar" role="progressbar" aria-label={text} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(percent)}>
+        <span style={{ width: `${Math.max(3, percent)}%` }} />
+      </div>
+      <p className="work__text">
+        <span className="work__stage">{text}</span>
+        <span className="work__meta">
+          <strong>{Math.floor(percent)}%</strong>
+          {seconds >= 2 && <span>{fmtClock(seconds)}</span>}
+        </span>
+      </p>
+      {seconds >= 15 && <p className="work__hint">The server slices one file at a time. Each file's price appears below as soon as it's ready.</p>}
+    </div>
+  );
+}
+
+/** The files in the order: pick one to see it and change its options. */
+function FileList({ files, money, onAddFiles }: { files: FilesProps; money: (n: number) => string; onAddFiles: (files: File[]) => void }) {
+  const inputRef = useRef<HTMLInputElement>(null);
+  return (
+    <section className="files" aria-labelledby="files-title">
+      <div className="files__head">
+        <h2 id="files-title" className="files__title">
+          Files <span className="files__count">{files.rows.length}</span>
+        </h2>
+        <button type="button" className="btn btn--link" onClick={() => inputRef.current?.click()}>
+          + Add files
+        </button>
+        <input
+          ref={inputRef}
+          type="file"
+          accept={UPLOAD_EXTENSIONS.join(',')}
+          multiple
+          className="visually-hidden"
+          tabIndex={-1}
+          aria-label="More model files"
+          onChange={(e) => {
+            const list = [...(e.target.files ?? [])];
+            if (list.length) onAddFiles(list);
+            e.target.value = '';
+          }}
+        />
+      </div>
+      {files.notice && (
+        <p role="alert" className="callout callout--error">
+          {files.notice}
+        </p>
+      )}
+      <ul className="files__list">
+        {files.rows.map((r) => {
+          const current = r.id === files.selectedId;
+          return (
+            <li key={r.id} className={`file-row${current ? ' file-row--current' : ''}`}>
+              <button type="button" className="file-row__main" aria-current={current ? 'true' : undefined} onClick={() => files.onSelect(r.id)}>
+                <span className="file-row__dot" style={{ background: r.color }} aria-hidden="true" />
+                <span className="file-row__text">
+                  <span className="file-row__name" title={r.name}>
+                    {r.name}
+                  </span>
+                  <span className="file-row__meta">
+                    {r.qty} × {r.material}
+                    {r.grams !== null ? ` · ${fmtNum(r.grams, r.grams < 10 ? 1 : 0)} g${r.qty > 1 ? ' each' : ''}` : ''}
+                  </span>
+                </span>
+                <span className="file-row__end">
+                  <FileState row={r} money={money} />
+                </span>
+              </button>
+              <button type="button" className="file-row__remove" aria-label={`Remove ${r.name}`} title="Remove" onClick={() => files.onRemove(r.id)}>
+                <svg viewBox="0 0 20 20" aria-hidden="true">
+                  <path d="M6 6l8 8M14 6l-8 8" />
+                </svg>
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
+
+function FileState({ row, money }: { row: PartRow; money: (n: number) => string }) {
+  const s = row.status;
+  if (row.failed) return <span className="file-row__state file-row__state--bad">Can't read</span>;
+  if (s.kind === 'working') {
+    const label =
+      s.step === 'connect'
+        ? 'Waiting'
+        : s.step === 'upload'
+          ? `Uploading${s.pct !== undefined ? ` ${Math.floor(s.pct * 100)}%` : ''}`
+          : s.step === 'read'
+            ? 'Reading'
+            : s.queued
+              ? 'In line'
+              : `Slicing${s.pct !== undefined ? ` ${Math.floor(s.pct * 100)}%` : ''}`;
+    return (
+      <span className="file-row__state">
+        {row.price !== null && <span className="file-row__price file-row__price--approx">≈ {money(row.price)}</span>}
+        <span className="file-row__work">
+          <span className="spinner spinner--sm" aria-hidden="true" />
+          {label}
+        </span>
+      </span>
+    );
+  }
+  return (
+    <span className="file-row__state">
+      {row.price !== null && (
+        <span className="file-row__price">
+          {s.kind === 'estimate' && '≈ '}
+          {money(row.price)}
+        </span>
+      )}
+      {s.kind === 'estimate' && <span className="file-row__work file-row__work--warn">Estimate</span>}
+      {row.qty > 1 && row.price !== null && s.kind !== 'estimate' && <span className="file-row__work">{money(row.price / row.qty)} each</span>}
+    </span>
   );
 }
 

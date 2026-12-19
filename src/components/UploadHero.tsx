@@ -3,13 +3,13 @@ import { UPLOAD_EXTENSIONS } from '../lib/loadModel';
 import type { ServerState } from '../App';
 
 interface Props {
-  onFile: (file: File) => void;
+  onFiles: (files: File[]) => void;
   onSample: () => void;
   server: ServerState;
   error: string | null;
 }
 
-export function UploadHero({ onFile, onSample, server, error }: Props) {
+export function UploadHero({ onFiles, onSample, server, error }: Props) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
   const limit = server.status === 'online' ? server.maxUploadMb : null;
@@ -34,8 +34,8 @@ export function UploadHero({ onFile, onSample, server, error }: Props) {
         onDrop={(e) => {
           e.preventDefault();
           setDragging(false);
-          const f = e.dataTransfer.files[0];
-          if (f) onFile(f);
+          const files = [...e.dataTransfer.files];
+          if (files.length) onFiles(files);
         }}
       >
         <span className="drop__icon" aria-hidden="true">
@@ -43,23 +43,24 @@ export function UploadHero({ onFile, onSample, server, error }: Props) {
             <path d="M12 16V4m0 0-4.5 4.5M12 4l4.5 4.5M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3" />
           </svg>
         </span>
-        <p className="drop__title">Drop your model here</p>
+        <p className="drop__title">Drop your models here</p>
         <p className="drop__sub">
-          STL, 3MF, OBJ or STEP{limit ? ` · up to ${limit >= 1024 ? `${(limit / 1024).toFixed(limit % 1024 ? 1 : 0)} GB` : `${limit} MB`}` : ''}
+          One or many files · STL, 3MF, OBJ or STEP{limit ? ` · up to ${limit >= 1024 ? `${(limit / 1024).toFixed(limit % 1024 ? 1 : 0)} GB` : `${limit} MB`}` : ''}
         </p>
         <button type="button" className="btn btn--primary" onClick={() => inputRef.current?.click()}>
-          Choose file
+          Choose files
         </button>
         <input
           ref={inputRef}
           type="file"
           accept={UPLOAD_EXTENSIONS.join(',')}
+          multiple
           className="visually-hidden"
           tabIndex={-1}
-          aria-label="Model file"
+          aria-label="Model files"
           onChange={(e) => {
-            const f = e.target.files?.[0];
-            if (f) onFile(f);
+            const files = [...(e.target.files ?? [])];
+            if (files.length) onFiles(files);
             e.target.value = '';
           }}
         />
@@ -80,8 +81,8 @@ export function UploadHero({ onFile, onSample, server, error }: Props) {
           <span className="how__n" aria-hidden="true">
             1
           </span>
-          <strong>Drop a model</strong>
-          <span>It's sliced on the server with your printer profile.</span>
+          <strong>Drop your models</strong>
+          <span>One file or a whole set. Each is sliced with your printer profile.</span>
         </li>
         <li>
           <span className="how__n" aria-hidden="true">

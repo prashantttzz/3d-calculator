@@ -6,6 +6,12 @@ Upload a customer's model (STL, 3MF, OBJ or STEP), pick material, quality, stren
 and get a price. Filament jobs are **sliced with PrusaSlicer**, so weight and print time are the
 same numbers your slicer gives.
 
+Drop **several files at once** for one order: each file is sliced and priced on its own, and the
+quote shows every file's price plus the combined total. Setup and the minimum order count once,
+parts in the same material share build plates, and the quantity discount uses the total number
+of pieces. Material and quality apply to all files by default; switch that off to set each file
+separately.
+
 Send the result to your customer as a **branded PDF** (your logo, colour, contact, quote number,
 valid-until date and a 3D thumbnail) or a **share link**. Set these up in Settings → Quote & brand.
 Share links carry the quote inside the URL (nothing is stored on the server), so they work forever
