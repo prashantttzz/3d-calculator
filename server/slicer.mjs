@@ -108,11 +108,15 @@ function run(args, timeoutMs = SLICE_TIMEOUT_MS, onLine) {
   });
 }
 
-/** Resident memory of a process in MB, from /proc (Linux). 0 if unknown. */
+/**
+ * Memory a process really holds, in MB, from /proc (Linux); 0 if unknown.
+ * Counts its own (anonymous) memory, not the shared program files the system can always
+ * drop: those don't cause out-of-memory kills.
+ */
 async function residentMb(pid) {
   try {
     const status = await readFile(`/proc/${pid}/status`, 'utf8');
-    const kb = Number(/^VmRSS:\s+(\d+)/m.exec(status)?.[1] ?? 0);
+    const kb = Number(/^RssAnon:\s+(\d+)/m.exec(status)?.[1] ?? /^VmRSS:\s+(\d+)/m.exec(status)?.[1] ?? 0);
     return kb / 1024;
   } catch {
     return 0;
