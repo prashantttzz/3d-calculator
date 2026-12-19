@@ -27,10 +27,30 @@ describe('customer quote', () => {
     expect(cq.no).toMatch(/^Q-261218-[0-9A-Z]{4}$/);
     expect(cq.total).toBeCloseTo(quote.total, 6);
     const sum = cq.lines.reduce((a, [, , amt]) => a + amt, 0);
-    expect(sum).toBeCloseTo(quote.total, 6);
+    expect(sum).toBeCloseTo(quote.total, 2);
     expect(JSON.stringify(cq)).not.toMatch(/profit|labour|electric/i);
     expect(cq.lines[0][0]).toContain('3 parts');
     expect(validUntil(cq)).toBe('2027-01-01');
+  });
+
+  it('can show only the total', () => {
+    const only = buildCustomerQuote(quote, opts, { ...DEFAULT_SETTINGS, customerBreakdown: 'total' }, 'cube.stl');
+    expect(only.lines).toEqual([]);
+    expect(only.total).toBeCloseTo(quote.total, 6);
+    expect(customerQuoteText(only)).toContain('Total:');
+  });
+
+  it('itemises the full breakdown with the margin folded in', () => {
+    const s = { ...DEFAULT_SETTINGS, customerBreakdown: 'full' as const, taxPercent: 18 };
+    const q = calculateQuote(geo, { ...opts, quantity: 1 }, s, sliced);
+    const full = buildCustomerQuote(q, { ...opts, quantity: 1 }, s, 'cube.stl');
+    const labels = full.lines.map(([l]) => l);
+    expect(labels).toEqual(expect.arrayContaining(['Material · PLA', 'Printing', 'Electricity', 'Setup & handling', 'Tax (18%)']));
+    expect(full.lines.reduce((a, [, , amt]) => a + amt, 0)).toBeCloseTo(q.total, 2);
+    // What the customer can add up on paper matches the printed total to the cent.
+    const cents = full.lines.reduce((a, [, , amt]) => a + Math.round(amt * 100), 0);
+    expect(cents).toBe(Math.round(q.total * 100));
+    expect(JSON.stringify(full)).not.toMatch(/profit|\/kg|\/g|\/h/i);
   });
 
   it('round-trips through a share link', async () => {

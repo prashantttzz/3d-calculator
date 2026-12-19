@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type RefObject } from 'react';
-import { customerQuoteText, encodeCustomerQuote, shareUrl, type CustomerQuote } from '../lib/customerQuote';
+import { adjustmentLines, customerQuoteText, encodeCustomerQuote, shareUrl, type CustomerQuote } from '../lib/customerQuote';
 import type { UpAxis } from '../lib/loadModel';
 import { fmtHours, fmtMoney, fmtNum, type FileUnits, type Quote, type QuoteOptions } from '../lib/pricing';
 import { QUALITY_PRESETS, type Material, type ShopSettings } from '../lib/settings';
@@ -268,7 +268,7 @@ export function QuotePanel(props: Props) {
                     </tr>
                   </>
                 )}
-                {(ownerView ? cq.lines.slice(1) : cq.lines).map(([label, detail, amount]) => (
+                {(ownerView ? adjustmentLines(quote, options, settings) : cq.lines).map(([label, detail, amount]) => (
                   <tr key={label} className={amount < 0 ? 'lines__good' : undefined}>
                     <th scope="row">
                       {label}
@@ -286,6 +286,12 @@ export function QuotePanel(props: Props) {
                 </tr>
               </tbody>
             </table>
+            {!ownerView && (
+              <p className="lines__note">
+                {settings.customerBreakdown === 'total' ? 'Customers see only the total.' : settings.customerBreakdown === 'full' ? 'Customers see this full breakdown.' : 'Customers see this short breakdown.'}{' '}
+                <a href="#/settings/brand">Change</a>
+              </p>
+            )}
           </div>
         </details>
       )}

@@ -10,6 +10,8 @@ Send the result to your customer as a **branded PDF** (your logo, colour, contac
 valid-until date and a 3D thumbnail) or a **share link**. Set these up in Settings → Quote & brand.
 Share links carry the quote inside the URL (nothing is stored on the server), so they work forever
 but are a snapshot: the quote number lets you check a price against your own records.
+You choose how much of the price customers see: the total only, a short breakdown, or a full one
+(material, printing, electricity, handling…) with your margin folded into each line.
 
 ## Run it
 
@@ -72,10 +74,12 @@ Real customer files are almost always under 50 MB.
 
 1. **Weight & time**
    - Filament: PrusaSlicer slices the model with your profile plus the customer's layer
-     height, infill, supports and material.
+     height, infill, supports and material. Its speed is capped by the lower of the printer's
+     and the material's max flow (mm³/s), and the time is then corrected by the printer's
+     *print time adjustment* (how far your real prints are from the slicer's estimate).
    - Resin: weight from the model's exact volume plus supports; time = layers × seconds per layer
      (parts sharing a plate print together).
-2. **Cost** = material + printer time + electricity + labour (setup + handling + finishing)
+2. **Cost** = material (grams × price per gram) + printer time + electricity + labour (setup + handling + finishing)
    + finishing supplies + failed-print buffer.
 3. **Price** = cost + profit margin, × turnaround, − quantity discount, topped up to the minimum
    order, + tax.

@@ -8,8 +8,8 @@ export interface Material {
   process: Process;
   /** g/cm³ */
   density: number;
-  /** price per kg of filament / resin */
-  pricePerKg: number;
+  /** Price per gram of filament / resin. */
+  pricePerGram: number;
   /** FDM: the most plastic the hot end can melt for this material, mm³/s (TPU ≈ 3, PLA ≈ 15). */
   maxFlow: number;
   /** Multiplier on printer power draw (hot bed/enclosure for ABS etc.). */
@@ -52,6 +52,10 @@ interface ProcessSettings {
 }
 
 export interface FdmSettings extends ProcessSettings {
+  /** The most plastic the hot end can melt, mm³/s. The slicer uses the lower of this and the material's max flow. */
+  maxFlow: number;
+  /** How far the printer's real print time is from the slicer's estimate (+10 = takes 10 % longer). */
+  timeAdjustPercent: number;
   lineWidth: number;
   wallCount: number;
   /** Average print speed, mm/s */
@@ -73,6 +77,10 @@ export interface SlicerProfile {
   ini: string;
 }
 
+/** How much of the price the customer sees on quotes, PDFs and share links. */
+export type CustomerBreakdown = 'total' | 'summary' | 'full';
+export const CUSTOMER_BREAKDOWNS: CustomerBreakdown[] = ['total', 'summary', 'full'];
+
 export interface ShopSettings {
   shopName: string;
   /** Phone, email or address line printed on customer quotes. */
@@ -85,6 +93,7 @@ export interface ShopSettings {
   quoteValidDays: number;
   /** Terms printed at the bottom of customer quotes. */
   quoteNotes: string;
+  customerBreakdown: CustomerBreakdown;
   /** Your own PrusaSlicer config; null = the server's built-in profile. */
   slicerProfile: SlicerProfile | null;
   currencySymbol: string;
@@ -127,6 +136,7 @@ export const DEFAULT_SETTINGS: ShopSettings = {
   brandColor: '#4f46e5',
   quoteValidDays: 14,
   quoteNotes: 'Prices include material, printing and handling. Colours may vary slightly between batches.',
+  customerBreakdown: 'summary',
   slicerProfile: null,
   currencySymbol: '₹',
   labourRatePerHour: 300,
@@ -144,6 +154,8 @@ export const DEFAULT_SETTINGS: ShopSettings = {
     buildVolume: { x: 256, y: 256, z: 256 },
     handlingMinutesPerPart: 5,
     supportDensity: 0.15,
+    maxFlow: 15,
+    timeAdjustPercent: 0,
     lineWidth: 0.45,
     wallCount: 3,
     printSpeed: 60,
@@ -160,15 +172,15 @@ export const DEFAULT_SETTINGS: ShopSettings = {
     plateUsage: 0.6,
   },
   materials: [
-    { id: 'pla', name: 'PLA', process: 'fdm', density: 1.24, pricePerKg: 1100, maxFlow: 15, powerFactor: 1, color: '#e8743b' },
-    { id: 'petg', name: 'PETG', process: 'fdm', density: 1.27, pricePerKg: 1300, maxFlow: 10, powerFactor: 1.1, color: '#3b8fe8' },
-    { id: 'abs', name: 'ABS', process: 'fdm', density: 1.04, pricePerKg: 1250, maxFlow: 12, powerFactor: 1.4, color: '#d8d4cc' },
-    { id: 'asa', name: 'ASA (UV resistant)', process: 'fdm', density: 1.07, pricePerKg: 1700, maxFlow: 12, powerFactor: 1.4, color: '#4a4a4a' },
-    { id: 'tpu', name: 'TPU (flexible)', process: 'fdm', density: 1.21, pricePerKg: 2000, maxFlow: 3.5, powerFactor: 1, color: '#2bb673' },
-    { id: 'pla-cf', name: 'PLA Carbon Fibre', process: 'fdm', density: 1.3, pricePerKg: 2600, maxFlow: 12, powerFactor: 1, color: '#2d2d2d' },
-    { id: 'nylon', name: 'Nylon (PA)', process: 'fdm', density: 1.14, pricePerKg: 3500, maxFlow: 8, powerFactor: 1.5, color: '#f2efe6' },
-    { id: 'resin-std', name: 'Standard resin', process: 'resin', density: 1.15, pricePerKg: 2500, maxFlow: 15, powerFactor: 1, color: '#9aa3ad' },
-    { id: 'resin-tough', name: 'Tough / ABS-like resin', process: 'resin', density: 1.12, pricePerKg: 3800, maxFlow: 15, powerFactor: 1, color: '#c9b79c' },
+    { id: 'pla', name: 'PLA', process: 'fdm', density: 1.24, pricePerGram: 1.1, maxFlow: 15, powerFactor: 1, color: '#e8743b' },
+    { id: 'petg', name: 'PETG', process: 'fdm', density: 1.27, pricePerGram: 1.3, maxFlow: 10, powerFactor: 1.1, color: '#3b8fe8' },
+    { id: 'abs', name: 'ABS', process: 'fdm', density: 1.04, pricePerGram: 1.25, maxFlow: 12, powerFactor: 1.4, color: '#d8d4cc' },
+    { id: 'asa', name: 'ASA (UV resistant)', process: 'fdm', density: 1.07, pricePerGram: 1.7, maxFlow: 12, powerFactor: 1.4, color: '#4a4a4a' },
+    { id: 'tpu', name: 'TPU (flexible)', process: 'fdm', density: 1.21, pricePerGram: 2, maxFlow: 3.5, powerFactor: 1, color: '#2bb673' },
+    { id: 'pla-cf', name: 'PLA Carbon Fibre', process: 'fdm', density: 1.3, pricePerGram: 2.6, maxFlow: 12, powerFactor: 1, color: '#2d2d2d' },
+    { id: 'nylon', name: 'Nylon (PA)', process: 'fdm', density: 1.14, pricePerGram: 3.5, maxFlow: 8, powerFactor: 1.5, color: '#f2efe6' },
+    { id: 'resin-std', name: 'Standard resin', process: 'resin', density: 1.15, pricePerGram: 2.5, maxFlow: 15, powerFactor: 1, color: '#9aa3ad' },
+    { id: 'resin-tough', name: 'Tough / ABS-like resin', process: 'resin', density: 1.12, pricePerGram: 3.8, maxFlow: 15, powerFactor: 1, color: '#c9b79c' },
   ],
   postProcessing: [
     { id: 'none', name: 'As printed (supports removed)', minutesPerPart: 0, materialCostPerPart: 0 },
@@ -205,6 +217,9 @@ export function mergeSettings(saved: unknown): ShopSettings {
     quantityDiscounts: Array.isArray(s.quantityDiscounts) ? s.quantityDiscounts : structuredClone(d.quantityDiscounts),
   };
   if (!isHexColor(merged.brandColor)) merged.brandColor = d.brandColor;
+  if (!CUSTOMER_BREAKDOWNS.includes(merged.customerBreakdown)) merged.customerBreakdown = d.customerBreakdown;
+  merged.fdm.maxFlow = finiteOr(merged.fdm.maxFlow, d.fdm.maxFlow);
+  merged.fdm.timeAdjustPercent = finiteOr(merged.fdm.timeAdjustPercent, 0);
   if (merged.logo && !/^data:image\/(png|jpeg|webp|svg\+xml);base64,/.test(merged.logo)) merged.logo = '';
   return merged;
 }
@@ -213,11 +228,23 @@ export function isHexColor(v: unknown): v is string {
   return typeof v === 'string' && /^#[0-9a-f]{6}$/i.test(v);
 }
 
-function migrateMaterial(m: Material & { speedFactor?: number }): Material {
-  if (typeof m.maxFlow === 'number' && Number.isFinite(m.maxFlow)) return m;
+type SavedMaterial = Material & { speedFactor?: number; pricePerKg?: number };
+
+/** Older saves: speedFactor instead of maxFlow, price per kg instead of per gram. */
+function migrateMaterial(m: SavedMaterial): Material {
+  const { speedFactor, pricePerKg, ...rest } = m;
   const known = DEFAULT_SETTINGS.materials.find((d) => d.id === m.id);
-  const { speedFactor, ...rest } = m;
-  return { ...rest, maxFlow: known?.maxFlow ?? Math.round(15 * (speedFactor ?? 1) * 10) / 10 };
+  const maxFlow = isFiniteNum(m.maxFlow) ? m.maxFlow : (known?.maxFlow ?? Math.round(15 * (speedFactor ?? 1) * 10) / 10);
+  const pricePerGram = isFiniteNum(m.pricePerGram) ? m.pricePerGram : isFiniteNum(pricePerKg) ? pricePerKg / 1000 : (known?.pricePerGram ?? 1);
+  return { ...rest, maxFlow, pricePerGram };
+}
+
+function isFiniteNum(v: unknown): v is number {
+  return typeof v === 'number' && Number.isFinite(v);
+}
+
+function finiteOr(v: unknown, fallback: number): number {
+  return isFiniteNum(v) ? v : fallback;
 }
 
 function pickPrimitives(s: Partial<ShopSettings>, d: ShopSettings): Partial<ShopSettings> {

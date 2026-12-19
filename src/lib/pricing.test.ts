@@ -157,6 +157,31 @@ describe('slicer results', () => {
     expect(r).toMatchObject({ layerHeight: 0.12, scalePercent: 500, supports: false, upAxis: 'y', filamentDensity: 1.24, maxVolumetricSpeed: 15 });
     expect(sliceRequestFor({ ...baseOpts, materialId: 'resin-std' }, DEFAULT_SETTINGS, 'z')).toBeNull();
   });
+
+  it('never asks the slicer for more flow than the hot end can melt', () => {
+    const slow = { ...DEFAULT_SETTINGS, fdm: { ...DEFAULT_SETTINGS.fdm, maxFlow: 8 } };
+    expect(sliceRequestFor(baseOpts, slow, 'z')?.maxVolumetricSpeed).toBe(8);
+    // TPU is slower than the printer: the material wins.
+    expect(sliceRequestFor({ ...baseOpts, materialId: 'tpu' }, slow, 'z')?.maxVolumetricSpeed).toBe(3.5);
+    // A slower hot end makes the offline estimate slower too.
+    const fast = calculateQuote(cube, baseOpts, DEFAULT_SETTINGS);
+    const limited = calculateQuote(cube, baseOpts, { ...DEFAULT_SETTINGS, fdm: { ...DEFAULT_SETTINGS.fdm, maxFlow: 2 } });
+    expect(limited.printHoursPerPart).toBeGreaterThan(fast.printHoursPerPart);
+  });
+
+  it('adjusts the slicer time to the real printer', () => {
+    const s = { ...DEFAULT_SETTINGS, fdm: { ...DEFAULT_SETTINGS.fdm, timeAdjustPercent: 10 } };
+    const q = calculateQuote(cube, baseOpts, s, sliced);
+    expect(q.printHoursPerPart).toBeCloseTo(1.1, 6);
+    expect(q.gramsPerPart).toBeCloseTo(10 * 1.03, 6);
+  });
+
+  it('prices material per gram', () => {
+    const q = calculateQuote(cube, baseOpts, DEFAULT_SETTINGS, sliced);
+    const line = q.lines.find((l) => l.key === 'material')!;
+    expect(line.amount).toBeCloseTo(10 * 1.03 * 1.1, 6);
+    expect(line.detail).toContain('1.10/g');
+  });
 });
 
 describe('fitsBuildVolume', () => {
@@ -182,5 +207,16 @@ describe('mergeSettings', () => {
     expect(s.materials[0].maxFlow).toBe(3.5);
     expect(s.materials[1].maxFlow).toBe(7.5);
     expect(s.slicerProfile).toBeNull();
+  });
+
+  it('turns old prices per kg into prices per gram', () => {
+    const s = mergeSettings({ materials: [{ id: 'pla', name: 'PLA', process: 'fdm', density: 1.24, pricePerKg: 1250, maxFlow: 15, powerFactor: 1, color: '#000' }] });
+    expect(s.materials[0].pricePerGram).toBe(1.25);
+    expect(s.materials[0]).not.toHaveProperty('pricePerKg');
+    expect(s.fdm.maxFlow).toBe(15);
+    expect(s.fdm.timeAdjustPercent).toBe(0);
+    expect(s.customerBreakdown).toBe('summary');
+    expect(mergeSettings({ customerBreakdown: 'everything' }).customerBreakdown).toBe('summary');
+    expect(mergeSettings({ customerBreakdown: 'full' }).customerBreakdown).toBe('full');
   });
 });

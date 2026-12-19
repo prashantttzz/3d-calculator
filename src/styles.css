@@ -1289,6 +1289,38 @@ svg {
   font-weight: 700;
 }
 
+.lines__note {
+  margin: 8px 0 0;
+  color: var(--text-3);
+  font-size: 12.5px;
+}
+
+.lines__note a {
+  color: var(--accent-fg);
+}
+
+.breakdown-pick {
+  display: grid;
+  gap: 8px;
+}
+
+.breakdown-pick .field__hint {
+  margin: 0;
+}
+
+.breakdown-pick__sample {
+  padding: 4px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+  border-collapse: separate;
+}
+
+.breakdown-pick__sample tr:last-child th,
+.breakdown-pick__sample tr:last-child td {
+  border-bottom: 0;
+}
+
 .panel__actions {
   display: grid;
   grid-template-columns: 1.15fr 1fr 1fr;

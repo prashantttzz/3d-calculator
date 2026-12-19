@@ -67,12 +67,14 @@ export function QuoteDocument({ cq, logo, thumb, className = '' }: Props) {
 
       <table className="quote-doc__lines">
         <caption className="visually-hidden">Price</caption>
-        <thead>
-          <tr>
-            <th scope="col">Description</th>
-            <th scope="col">Amount</th>
-          </tr>
-        </thead>
+        {cq.lines.length > 0 && (
+          <thead>
+            <tr>
+              <th scope="col">Description</th>
+              <th scope="col">Amount</th>
+            </tr>
+          </thead>
+        )}
         <tbody>
           {cq.lines.map(([label, detail, amount]) => (
             <tr key={label}>

@@ -1,9 +1,10 @@
 import { useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import type { ServerState } from '../App';
 import type { Vec3 } from '../lib/geometry';
-import { DEFAULT_SETTINGS, isHexColor, mergeSettings, type Material, type PostProcessOption, type Process, type QuantityDiscount, type ShopSettings, type UrgencyOption } from '../lib/settings';
+import { fmtHours, fmtMoney } from '../lib/pricing';
+import { DEFAULT_SETTINGS, isHexColor, mergeSettings, type CustomerBreakdown, type Material, type PostProcessOption, type Process, type QuantityDiscount, type ShopSettings, type UrgencyOption } from '../lib/settings';
 import type { CustomerQuote } from '../lib/customerQuote';
-import { NumberField, SelectField, TextField } from './fields';
+import { NumberField, Segmented, SelectField, TextField } from './fields';
 import { QuoteDocument } from './QuoteDocument';
 
 interface Props {
@@ -108,6 +109,26 @@ export function SettingsPage({ settings, onChange, saveFailed, server }: Props) 
         {tab === 'printers' && (
           <>
             <Card title="FDM printer" description="Weight and time come from the slicer. These cover running cost and handling.">
+              <NumberField
+                label="Max flow (hot end)"
+                suffix="mm³/s"
+                value={settings.fdm.maxFlow}
+                min={0.5}
+                max={200}
+                step={0.5}
+                onChange={(maxFlow) => setFdm({ maxFlow })}
+                hint="How much plastic your hot end can melt per second. Stock hot ends ≈ 12–15, high-flow ≈ 25–35. Sets how fast the slicer prints."
+              />
+              <NumberField
+                label="Print time adjustment"
+                suffix="%"
+                value={settings.fdm.timeAdjustPercent}
+                min={-50}
+                max={200}
+                step={1}
+                onChange={(timeAdjustPercent) => setFdm({ timeAdjustPercent })}
+                hint={<TimeAdjustHint pct={settings.fdm.timeAdjustPercent} />}
+              />
               <NumberField label="Power draw" suffix="W" value={settings.fdm.printerWatts} min={0} onChange={(printerWatts) => setFdm({ printerWatts })} hint="Average while printing." />
               <NumberField label="Machine cost" suffix={`${sym}/h`} value={settings.fdm.machineCostPerHour} min={0} onChange={(machineCostPerHour) => setFdm({ machineCostPerHour })} hint="Printer price ÷ lifetime hours + upkeep." />
               <NumberField label="Handling per part" suffix="min" value={settings.fdm.handlingMinutesPerPart} min={0} onChange={(handlingMinutesPerPart) => setFdm({ handlingMinutesPerPart })} hint="Removing, cleaning supports, packing." />
@@ -134,7 +155,7 @@ export function SettingsPage({ settings, onChange, saveFailed, server }: Props) 
         )}
 
         {tab === 'materials' && (
-          <Card title="Materials" description="Max flow is how fast your hot end can melt it (mm³/s). The slicer uses it to slow down for materials like TPU." wide>
+          <Card title="Materials" description="Price is per gram (a 1 kg spool at 1,100 is 1.10/g). Max flow is how fast the material can be melted, in mm³/s: the slicer slows down for materials like TPU, and never goes past your printer's own max flow." wide>
             <div className="table-wrap">
               <table className="edit-table">
                 <thead>
@@ -145,7 +166,7 @@ export function SettingsPage({ settings, onChange, saveFailed, server }: Props) 
                     <th scope="col">Name</th>
                     <th scope="col">Type</th>
                     <th scope="col">Density g/cm³</th>
-                    <th scope="col">Price {sym}/kg</th>
+                    <th scope="col">Price {sym}/g</th>
                     <th scope="col">Max flow</th>
                     <th scope="col">Power ×</th>
                     <th scope="col">
@@ -178,7 +199,7 @@ export function SettingsPage({ settings, onChange, saveFailed, server }: Props) 
                           <NumberField hideLabel label={`${name} density`} value={m.density} min={0.1} max={25} step={0.01} onChange={(v) => upd({ density: v })} />
                         </td>
                         <td>
-                          <NumberField hideLabel label={`${name} price per kg`} value={m.pricePerKg} min={0} step={50} onChange={(v) => upd({ pricePerKg: v })} />
+                          <NumberField hideLabel label={`${name} price per gram`} value={m.pricePerGram} min={0} max={10000} step={0.05} onChange={(v) => upd({ pricePerGram: v })} />
                         </td>
                         <td>
                           <NumberField hideLabel label={`${name} max flow`} value={m.maxFlow} min={0.5} max={200} step={0.5} onChange={(v) => upd({ maxFlow: v })} />
@@ -198,7 +219,7 @@ export function SettingsPage({ settings, onChange, saveFailed, server }: Props) 
             <button
               type="button"
               className="btn btn--soft"
-              onClick={() => set({ materials: [...settings.materials, { id: newId('mat'), name: 'New material', process: 'fdm', density: 1.24, pricePerKg: 1000, maxFlow: 12, powerFactor: 1, color: '#8b8b96' }] })}
+              onClick={() => set({ materials: [...settings.materials, { id: newId('mat'), name: 'New material', process: 'fdm', density: 1.24, pricePerGram: 1, maxFlow: 12, powerFactor: 1, color: '#8b8b96' }] })}
             >
               Add material
             </button>
@@ -538,6 +559,34 @@ function useSettingsTab(): TabId {
   return (TABS.find((t) => t.id === id)?.id ?? 'pricing') as TabId;
 }
 
+const BREAKDOWN_HINT: Record<CustomerBreakdown, string> = {
+  total: 'Customers see one price, with no lines. Applies to the quote screen, PDF, share link and copied text.',
+  summary: 'One printing line, plus any rush fee, discount, minimum order top-up and tax.',
+  full: 'Material, printing time, electricity, handling and more. Each line includes your margin, so your costs and profit stay private.',
+};
+
+/** Example lines for the settings preview; each set adds up to 240. */
+const SAMPLE_LINES: Record<CustomerBreakdown, [string, string, number][]> = {
+  total: [],
+  summary: [['3D printing', 'PLA, standard quality', 240]],
+  full: [
+    ['Material · PLA', '48 g', 66],
+    ['Printing', '2 h 30 min of printer time', 48.75],
+    ['Electricity', '0.38 kWh', 3.9],
+    ['Setup & handling', '20 min of hands-on work', 108.33],
+    ['Reprint allowance', 'Covers prints that fail', 13.02],
+  ],
+};
+
+function TimeAdjustHint({ pct }: { pct: number }) {
+  if (!pct) return <>If prints take longer than the slicer says, enter how much. Example: slicer says 2 h, real print takes 2 h 12 min → 10.</>;
+  return (
+    <>
+      A 2 h slicer estimate is charged as {fmtHours(2 * (1 + pct / 100))}.
+    </>
+  );
+}
+
 const BRAND_PRESETS = ['#4f46e5', '#2563eb', '#0891b2', '#059669', '#ea580c', '#e11d48', '#9333ea', '#27272a'];
 
 function BrandTab({ settings, set, onStatus }: { settings: ShopSettings; set: (patch: Partial<ShopSettings>) => void; onStatus: (s: string) => void }) {
@@ -570,7 +619,7 @@ function BrandTab({ settings, set, onStatus }: { settings: ShopSettings; set: (p
     ],
     qty: 1,
     currency: settings.currencySymbol,
-    lines: [['3D printing', 'PLA, standard quality', 240]],
+    lines: SAMPLE_LINES[settings.customerBreakdown],
     total: 240,
     perUnit: 240,
     exact: true,
@@ -671,6 +720,37 @@ function BrandTab({ settings, set, onStatus }: { settings: ShopSettings; set: (p
       </Card>
 
       <Card title="Customer quotes">
+        <div className="card__full breakdown-pick">
+          <Segmented<CustomerBreakdown>
+            legend="Price breakdown customers see"
+            value={settings.customerBreakdown}
+            onChange={(customerBreakdown) => set({ customerBreakdown })}
+            options={[
+              { value: 'total', label: 'Total only' },
+              { value: 'summary', label: 'Short' },
+              { value: 'full', label: 'Full' },
+            ]}
+          />
+          <p className="field__hint">{BREAKDOWN_HINT[settings.customerBreakdown]}</p>
+          <table className="lines breakdown-pick__sample">
+            <caption className="visually-hidden">Example of what customers see</caption>
+            <tbody>
+              {sample.lines.map(([label, detail, amount]) => (
+                <tr key={label}>
+                  <th scope="row">
+                    {label}
+                    {detail && <small>{detail}</small>}
+                  </th>
+                  <td>{fmtMoney(amount, settings.currencySymbol)}</td>
+                </tr>
+              ))}
+              <tr className="lines__total">
+                <th scope="row">Total</th>
+                <td>{fmtMoney(sample.total, settings.currencySymbol)}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
         <NumberField label="Valid for" suffix="days" value={settings.quoteValidDays} min={0} max={365} integer onChange={(quoteValidDays) => set({ quoteValidDays })} hint="0 leaves the expiry date off." />
         <div className="card__full">
           <TextField label="Notes and terms" rows={3} maxLength={600} value={settings.quoteNotes} onChange={(quoteNotes) => set({ quoteNotes })} hint="Printed at the bottom of the quote." />

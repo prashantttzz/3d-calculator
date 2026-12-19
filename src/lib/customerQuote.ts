@@ -49,20 +49,25 @@ export function buildCustomerQuote(quote: Quote, options: QuoteOptions, settings
   if (urgency && urgency.multiplier !== 1) specs.push(['Turnaround', urgency.name]);
 
   const printing = quote.productionCost + quote.profit;
-  const lines: [string, string, number][] = [
-    [
-      `3D printing${qty > 1 ? ` · ${qty} parts` : ''}`,
-      [quote.material.name, `${(quality?.name ?? 'custom').toLowerCase()} quality`, hasFinish ? post.name.toLowerCase() : '', qty > 1 ? `${money(printing / qty)} each` : '']
-        .filter(Boolean)
-        .join(', '),
-      printing,
-    ],
-  ];
-  if (quote.urgencySurcharge > 0) lines.push([urgency?.name ?? 'Express', 'Faster turnaround', quote.urgencySurcharge]);
-  if (quote.discount > 0) lines.push(['Quantity discount', `${quote.discountPercent}% off`, -quote.discount]);
-  if (quote.minimumOrderTopUp > 0) lines.push(['Minimum order', `Orders start at ${money(settings.minimumOrder)}`, quote.minimumOrderTopUp]);
-  if (quote.tax > 0) lines.push([`Tax (${settings.taxPercent}%)`, '', quote.tax]);
+  let lines: [string, string, number][];
+  if (settings.customerBreakdown === 'total') {
+    lines = [];
+  } else if (settings.customerBreakdown === 'full') {
+    lines = [...itemisedLines(quote, options, settings, qty), ...adjustmentLines(quote, options, settings)];
+  } else {
+    lines = [
+      [
+        `3D printing${qty > 1 ? ` · ${qty} parts` : ''}`,
+        [quote.material.name, `${(quality?.name ?? 'custom').toLowerCase()} quality`, hasFinish ? post.name.toLowerCase() : '', qty > 1 ? `${money(printing / qty)} each` : '']
+          .filter(Boolean)
+          .join(', '),
+        printing,
+      ],
+      ...adjustmentLines(quote, options, settings),
+    ];
+  }
 
+  lines = roundLines(lines, quote.total);
   const date = isoDate(now);
   const no = `Q-${date.slice(2).replaceAll('-', '')}-${hash([modelName, JSON.stringify(options), quote.total.toFixed(2)].join('|')).slice(0, 4).toUpperCase()}`;
 
@@ -82,6 +87,56 @@ export function buildCustomerQuote(quote: Quote, options: QuoteOptions, settings
     exact: quote.source === 'slicer' || isResin,
     notes: settings.quoteNotes.trim(),
   };
+}
+
+/**
+ * The shop's cost lines in customer words, each with its share of the profit folded in,
+ * so they add up to the printing price without showing costs or margin.
+ */
+function itemisedLines(quote: Quote, options: QuoteOptions, settings: ShopSettings, qty: number): [string, string, number][] {
+  const markup = 1 + settings.profitMarginPercent / 100;
+  const post = settings.postProcessing.find((p) => p.id === options.postProcessId);
+  const label: Record<string, [string, string]> = {
+    material: [`Material · ${quote.material.name}`, `${fmtNum(quote.totalGrams, quote.totalGrams < 10 ? 1 : 0)} g${qty > 1 ? ` for ${qty} parts` : ''}`],
+    machine: ['Printing', `${fmtHours(quote.printHours)} of printer time`],
+    electricity: ['Electricity', `${fmtNum(quote.energyKwh, 2)} kWh`],
+    labour: ['Setup & handling', `${fmtNum(quote.labourHours * 60, 0)} min of hands-on work`],
+    consumables: ['Finishing supplies', post?.name ?? ''],
+    failure: ['Reprint allowance', 'Covers prints that fail'],
+  };
+  return quote.lines.map((l) => {
+    const [name, detail] = label[l.key] ?? [l.label, ''];
+    return [name, detail, l.amount * markup];
+  });
+}
+
+/**
+ * Round every line to whole cents so the printed lines add up exactly to the printed total.
+ * Any leftover cent goes on the biggest line.
+ */
+function roundLines(lines: [string, string, number][], total: number): [string, string, number][] {
+  if (!lines.length) return lines;
+  const cents = (n: number) => Math.round(n * 100);
+  const out = lines.map(([l, d, a]): [string, string, number] => [l, d, cents(a) / 100]);
+  const diff = cents(total) - out.reduce((sum, [, , a]) => sum + cents(a), 0);
+  if (diff !== 0) {
+    let big = 0;
+    out.forEach(([, , a], i) => Math.abs(a) > Math.abs(out[big][2]) && (big = i));
+    out[big][2] = (cents(out[big][2]) + diff) / 100;
+  }
+  return out;
+}
+
+/** Surcharge, discount, minimum order and tax: shown in both the short and full breakdowns. */
+export function adjustmentLines(quote: Quote, options: QuoteOptions, settings: ShopSettings): [string, string, number][] {
+  const money = (n: number) => fmtMoney(n, settings.currencySymbol);
+  const urgency = settings.urgency.find((u) => u.id === options.urgencyId);
+  const lines: [string, string, number][] = [];
+  if (quote.urgencySurcharge > 0) lines.push([urgency?.name ?? 'Express', 'Faster turnaround', quote.urgencySurcharge]);
+  if (quote.discount > 0) lines.push(['Quantity discount', `${quote.discountPercent}% off`, -quote.discount]);
+  if (quote.minimumOrderTopUp > 0) lines.push(['Minimum order', `Orders start at ${money(settings.minimumOrder)}`, quote.minimumOrderTopUp]);
+  if (quote.tax > 0) lines.push([`Tax (${settings.taxPercent}%)`, '', quote.tax]);
+  return lines;
 }
 
 export function validUntil(cq: CustomerQuote): string | null {

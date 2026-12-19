@@ -116,8 +116,19 @@ export function sliceRequestFor(opts: QuoteOptions, settings: ShopSettings, upAx
     scalePercent: round4(UNIT_SCALE[opts.units] * Math.max(1, opts.scalePercent)),
     upAxis,
     filamentDensity: material.density,
-    maxVolumetricSpeed: material.maxFlow,
+    maxVolumetricSpeed: effectiveFlow(material, settings),
   };
+}
+
+/** Plastic per second the slicer may push: limited by both the hot end and the material. */
+export function effectiveFlow(material: Material, settings: ShopSettings): number {
+  const printer = settings.fdm.maxFlow > 0 ? settings.fdm.maxFlow : Infinity;
+  return Math.min(material.maxFlow, printer);
+}
+
+/** Turns the slicer's estimate into your printer's real time. */
+export function timeFactor(settings: ShopSettings): number {
+  return Math.max(0.1, 1 + (settings.fdm.timeAdjustPercent || 0) / 100);
 }
 
 export function findMaterial(settings: ShopSettings, id: string): Material | undefined {
@@ -169,7 +180,7 @@ export function calculateQuote(geo: ModelGeometry, opts: QuoteOptions, settings:
     source = 'slicer';
     gramsPerPart = sliced.grams * waste;
     filamentMetresPerPart = sliced.filamentMm !== null ? (sliced.filamentMm * waste) / 1000 : null;
-    printHoursPerPart = sliced.printSeconds / 3600;
+    printHoursPerPart = (sliced.printSeconds / 3600) * timeFactor(settings);
     const first = sliced.firstLayerHeight ?? layerHeight;
     layerCount = Math.max(1, Math.ceil((size.z - first) / layerHeight) + 1);
   } else {
@@ -179,7 +190,7 @@ export function calculateQuote(geo: ModelGeometry, opts: QuoteOptions, settings:
     const infill = Math.max(0, volume - shell) * clamp(opts.infillPercent, 0, 100) / 100;
     const support = useSupports ? (geo.supportColumnVolume !== null ? geo.supportColumnVolume * s ** 3 * fdm.supportDensity : volume * 0.1) : 0;
     const extruded = shell + infill + support;
-    const flow = Math.min(layerHeight * fdm.lineWidth * fdm.printSpeed, material.maxFlow); // mm³/s
+    const flow = Math.min(layerHeight * fdm.lineWidth * fdm.printSpeed, effectiveFlow(material, settings)); // mm³/s
     gramsPerPart = (extruded / 1000) * material.density * waste;
     filamentMetresPerPart = (extruded * waste) / FILAMENT_AREA_MM2 / 1000;
     printHoursPerPart = (extruded / flow / 3600) * fdm.travelOverhead;
@@ -189,7 +200,7 @@ export function calculateQuote(geo: ModelGeometry, opts: QuoteOptions, settings:
   const printHours = isResin ? resinPlateHours * plates : printHoursPerPart * qty + (settings.fdm.heatupMinutes / 60) * plates;
 
   // --- Costs -----------------------------------------------------------------------------
-  const materialCost = (totalGrams / 1000) * material.pricePerKg;
+  const materialCost = totalGrams * material.pricePerGram;
   const energyKwh = (proc.printerWatts * material.powerFactor * printHours) / 1000;
   const electricityCost = energyKwh * settings.electricityPricePerKwh;
   const machineCost = printHours * proc.machineCostPerHour;
@@ -202,7 +213,7 @@ export function calculateQuote(geo: ModelGeometry, opts: QuoteOptions, settings:
   const n = (v: number, d: number) => fmtNum(v, d);
 
   const lines: CostLine[] = [
-    { key: 'material', label: `${material.name}`, detail: `${n(totalGrams, 1)} g at ${n(material.pricePerKg, 0)}/kg`, amount: materialCost },
+    { key: 'material', label: `${material.name}`, detail: `${n(totalGrams, 1)} g at ${fmtRate(material.pricePerGram)}/g`, amount: materialCost },
     { key: 'machine', label: 'Printer time', detail: `${fmtHours(printHours)} at ${n(proc.machineCostPerHour, 2)}/h`, amount: machineCost },
     { key: 'electricity', label: 'Electricity', detail: `${n(energyKwh, 2)} kWh at ${n(settings.electricityPricePerKwh, 2)}/kWh`, amount: electricityCost },
     {
@@ -300,6 +311,11 @@ export function fmtHours(hours: number): string {
   if (d > 0) return `${d} d ${h} h`;
   if (h === 0) return `${m} min`;
   return m === 0 ? `${h} h` : `${h} h ${m} min`;
+}
+
+/** 1.1 → "1.10", 0.085 → "0.085": enough digits for small per-gram prices. */
+export function fmtRate(n: number): string {
+  return n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: n < 1 ? 3 : 2 });
 }
 
 export function fmtMoney(n: number, symbol: string): string {
