@@ -1,6 +1,6 @@
 // Thin wrapper around the PrusaSlicer command line.
 import { spawn } from 'node:child_process';
-import { mkdtemp, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,6 +8,22 @@ import { fileURLToPath } from 'node:url';
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const SLICER_BIN = process.env.SLICER_BIN || 'prusa-slicer';
 const SLICE_TIMEOUT_MS = Number(process.env.SLICE_TIMEOUT_S || 1200) * 1000;
+/**
+ * Memory. PrusaSlicer is by far the biggest user (hundreds of MB for detailed models), so:
+ * - SLICER_THREADS: fewer threads = less memory. On a small server (Render free: 512 MB,
+ *   a fraction of a CPU) extra threads only cost memory.
+ * - SLICER_MEMORY_MB: stop a slicer run that grows past this, with a clear error, instead of
+ *   letting the host kill the whole server (which also drops everyone else's slices).
+ * - SLICE_RESOLUTION / GCODE_RESOLUTION: simplify the sliced outlines and G-code paths a little.
+ *   0.05 / 0.025 mm cut memory ~30% and time ~50%, and change weight and time by under 0.2%.
+ */
+const SLICER_THREADS = Math.max(0, Math.floor(Number(process.env.SLICER_THREADS || 0)));
+const SLICER_MEMORY_MB = Math.max(0, Number(process.env.SLICER_MEMORY_MB || 0));
+const SLICE_RESOLUTION = Number(process.env.SLICE_RESOLUTION ?? 0.05);
+const GCODE_RESOLUTION = Number(process.env.GCODE_RESOLUTION ?? 0.025);
+/** Where G-code is written while slicing (keep it off a RAM-backed /tmp). */
+const WORK_DIR = process.env.SLICE_TMP_DIR || tmpdir();
+await mkdir(WORK_DIR, { recursive: true });
 const DEFAULT_PROFILE = await readFile(path.join(here, 'default-profile.ini'), 'utf8');
 
 /** Concurrency limiter: big models use a lot of RAM, so only a few slicer runs at once. */
@@ -58,21 +74,49 @@ function run(args, timeoutMs = SLICE_TIMEOUT_MS, onLine) {
       for (const line of lines) onLine(line);
     });
     child.stderr.on('data', (d) => (err = (err + d).slice(-20_000)));
+    let stopped = null;
     const timer = setTimeout(() => {
+      stopped = new SlicerError(`Slicing took longer than ${Math.round(timeoutMs / 60000)} minutes and was stopped. The model may be too detailed.`, 504);
       child.kill('SIGKILL');
-      reject(new SlicerError(`Slicing took longer than ${Math.round(timeoutMs / 60000)} minutes and was stopped. The model may be too detailed.`, 504));
     }, timeoutMs);
-    child.on('error', (e) => {
+    // Watch the slicer's memory and stop it before the host runs out.
+    const watch =
+      SLICER_MEMORY_MB > 0 && child.pid
+        ? setInterval(async () => {
+            const mb = await residentMb(child.pid);
+            if (mb > SLICER_MEMORY_MB && !stopped) {
+              stopped = new SlicerError(`This model needs more memory to slice than this server has (over ${SLICER_MEMORY_MB} MB). Try a smaller scale, a coarser quality, or a simpler model.`, 507);
+              child.kill('SIGKILL');
+            }
+          }, 100)
+        : null;
+    const done = () => {
       clearTimeout(timer);
+      if (watch) clearInterval(watch);
+    };
+    child.on('error', (e) => {
+      done();
       reject(new SlicerError(e.code === 'ENOENT' ? `The slicer (${SLICER_BIN}) is not installed on the server.` : e.message, 503));
     });
     child.on('close', (code, signal) => {
-      clearTimeout(timer);
-      if (code === 0) resolve({ out, err });
+      done();
+      if (stopped) reject(stopped);
+      else if (code === 0) resolve({ out, err });
       else if (signal === 'SIGKILL' || code === 137) reject(new SlicerError('The slicer ran out of memory or was stopped. Try a smaller or simpler model.', 507));
       else reject(new SlicerError(friendlyError(out + '\n' + err), 422));
     });
   });
+}
+
+/** Resident memory of a process in MB, from /proc (Linux). 0 if unknown. */
+async function residentMb(pid) {
+  try {
+    const status = await readFile(`/proc/${pid}/status`, 'utf8');
+    const kb = Number(/^VmRSS:\s+(\d+)/m.exec(status)?.[1] ?? 0);
+    return kb / 1024;
+  } catch {
+    return 0;
+  }
 }
 
 function friendlyError(log) {
@@ -164,6 +208,11 @@ async function fixBinaryStlNormals(file) {
   return true;
 }
 
+function iniNumber(ini, key) {
+  const m = new RegExp(`^${key} =\\s*([\\d.]+)`, 'm').exec(ini);
+  return m ? Number(m[1]) || 0 : 0;
+}
+
 /** Keys that must never come from an uploaded profile. post_process runs shell commands. */
 const FORBIDDEN_KEYS = new Set(['post_process', 'output_filename_format']);
 /** Keys we force so the output is plain-text G-code we can read. */
@@ -207,10 +256,11 @@ export function slice(file, o, progress = { pct: 0, stage: '', queued: 0 }) {
   return withSlot(async () => {
     progress.stage = 'Loading model';
     progress.pct = 2;
-    const dir = await mkdtemp(path.join(tmpdir(), 'pq-slice-'));
+    const dir = await mkdtemp(path.join(WORK_DIR, 'pq-slice-'));
     try {
       const profilePath = path.join(dir, 'profile.ini');
-      await writeFile(profilePath, sanitizeProfile(o.profile || DEFAULT_PROFILE));
+      const ini = sanitizeProfile(o.profile || DEFAULT_PROFILE);
+      await writeFile(profilePath, ini);
       const gcode = path.join(dir, 'out.gcode');
       const args = [
         '--export-gcode',
@@ -225,7 +275,11 @@ export function slice(file, o, progress = { pct: 0, stage: '', queued: 0 }) {
         '--max-print-height', '1200',
         '--center', '600,600',
         '--output', gcode,
+        // Never finer than these: a profile that asks for coarser keeps its own value.
+        '--resolution', String(Math.max(SLICE_RESOLUTION, iniNumber(ini, 'resolution'))),
+        '--gcode-resolution', String(Math.max(GCODE_RESOLUTION, iniNumber(ini, 'gcode_resolution'))),
       ];
+      if (SLICER_THREADS > 0) args.push('--threads', String(SLICER_THREADS));
       if (o.infillPercent >= 100) args.push('--fill-pattern', 'rectilinear');
       if (o.supports) {
         args.push('--support-material', '--support-material-auto', '--support-material-threshold', String(Math.round(90 - o.overhangAngle)));

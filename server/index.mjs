@@ -126,6 +126,7 @@ async function uploadModel(req, res, url) {
       throw e;
     }
     infoCache.set(id, info);
+    if (infoCache.size > 2000) infoCache.delete(infoCache.keys().next().value);
   }
   send(res, 200, { id, bytes: size, info });
 }

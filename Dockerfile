@@ -16,8 +16,11 @@ WORKDIR /app
 COPY --from=build /app/dist ./dist
 COPY server ./server
 COPY package.json ./
-ENV HOST=0.0.0.0 PORT=8787 MAX_UPLOAD_MB=2048 MAX_JOBS=2
+# SLICER_* are small-server defaults (Render free: 512 MB). Raise them on a bigger machine.
+ENV HOST=0.0.0.0 PORT=8787 MAX_UPLOAD_MB=2048 MAX_JOBS=2 \
+    SLICER_THREADS=1 SLICER_MEMORY_MB=370 SLICE_TMP_DIR=/app/.data/tmp
 EXPOSE 8787
 RUN mkdir -p /app/.data && chown node:node /app/.data
 USER node
-CMD ["node", "server/index.mjs"]
+# A small heap: the server only streams files and keeps small caches.
+CMD ["node", "--max-old-space-size=128", "server/index.mjs"]

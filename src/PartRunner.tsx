@@ -180,7 +180,8 @@ export function PartRunner({ part, server, settings, sliceCache, onView, onTiny 
             return;
           }
           // Connection dropped or the server is restarting (free hosting does this): try again shortly.
-          const dropped = !(e instanceof ApiError) || e.status === 0 || e.status >= 502;
+          // Not for 504 (too slow) or 507 (too big): those would fail the same way again.
+          const dropped = !(e instanceof ApiError) || e.status === 0 || e.status === 502 || e.status === 503;
           if (dropped && retries.current < 3) {
             retries.current++;
             window.setTimeout(() => setRetryNonce((n) => n + 1), 3000 * retries.current);

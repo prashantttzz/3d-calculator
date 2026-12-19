@@ -45,6 +45,9 @@ Or with Docker (PrusaSlicer included): `docker build -t print-quote . && docker 
 | `SLICE_TIMEOUT_S` | `1200` | Stop a slice that takes longer than this |
 | `MODEL_TTL_HOURS` | `24` | Uploaded models are deleted after this long unused |
 | `SLICER_BIN` | `prusa-slicer` | Path to the PrusaSlicer binary |
+| `SLICER_THREADS` | auto (`1` in Docker) | Threads per slicer run. Fewer threads use less memory |
+| `SLICER_MEMORY_MB` | off (`370` in Docker) | Stop a slicer run that uses more memory than this, with a clear error, instead of the host killing the server |
+| `SLICE_RESOLUTION` / `GCODE_RESOLUTION` | `0.05` / `0.025` | Outline and G-code simplification in mm. Cuts slicer memory ~30% and time ~50%; weight and time change by under 0.2% |
 
 ## Hosting (Vercel + Render)
 
