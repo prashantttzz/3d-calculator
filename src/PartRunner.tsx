@@ -62,6 +62,9 @@ export function PartRunner({ part, server, settings, sliceCache, onView, onTiny 
   /** Bumped to upload the same file again (the server forgot it after a restart). */
   const [uploadNonce, setUploadNonce] = useState(0);
   const reuploads = useRef(0);
+  /** Bumped to try a slice again after the connection dropped (server restarting). */
+  const [retryNonce, setRetryNonce] = useState(0);
+  const retries = useRef(0);
   const tinyChecked = useRef(false);
 
   // ---- Local preview (Web Worker) -------------------------------------------------------
@@ -176,6 +179,13 @@ export function PartRunner({ part, server, settings, sliceCache, onView, onTiny 
             setUploadNonce((n) => n + 1);
             return;
           }
+          // Connection dropped or the server is restarting (free hosting does this): try again shortly.
+          const dropped = !(e instanceof ApiError) || e.status === 0 || e.status >= 502;
+          if (dropped && retries.current < 3) {
+            retries.current++;
+            window.setTimeout(() => setRetryNonce((n) => n + 1), 3000 * retries.current);
+            return;
+          }
           setSlice({ key: sliceKey, status: 'error', error: e.message });
         },
       );
@@ -186,7 +196,7 @@ export function PartRunner({ part, server, settings, sliceCache, onView, onTiny 
     };
     // sliceKey captures serverModel, sliceReq and profile
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sliceKey]);
+  }, [sliceKey, retryNonce]);
 
   // ---- Live slicer progress (polled while a slice runs) ----------------------------------
   const [sliceProgress, setSliceProgress] = useState<{ jobId: string; p: SliceProgress } | null>(null);
